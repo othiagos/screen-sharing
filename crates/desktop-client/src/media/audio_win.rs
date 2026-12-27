@@ -109,7 +109,7 @@ impl AudioCapturer for WindowsAudioCapturer {
             .name("wasapi-audio-capture".to_string())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_wasapi_capture_loop(mode, tx, warning_tx, cancel)
+                    run_wasapi_capture_loop(mode, &tx, warning_tx.as_ref(), &cancel)
                 }));
                 match res {
                     Ok(Ok(())) => {}
@@ -166,16 +166,15 @@ fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient, MediaError
     // (`STATUS_HEAP_CORRUPTION` 0xC0000374) and crashes the process!
     // Wrapping in `ManuallyDrop` ensures `PropVariantClear` is never called on stack memory.
     let mut prop_variant = std::mem::ManuallyDrop::new(PROPVARIANT::default());
-    // SAFETY: `PROPVARIANT` on x86_64/arm64 Windows has `vt` at offset 0 (`u16`), `blob.cbSize`
-    // at offset 8 (`u32`), and `blob.pBlobData` at offset 16 (`*mut c_void`). `activation_params`
-    // outlives the `ActivateAudioInterfaceAsync` call and `ManuallyDrop` suppresses `PropVariantClear`.
+    // SAFETY: `PROPVARIANT` on 64-bit Windows is 8-byte aligned (24 bytes total = 3 × `u64`),
+    // with `vt` (`u16`) at offset 0, `blob.cbSize` (`u32`) at offset 8 (`+1` `u64`), and
+    // `blob.pBlobData` (`*mut c_void`) at offset 16 (`+2` `u64`). `activation_params` outlives
+    // `ActivateAudioInterfaceAsync` and `ManuallyDrop` suppresses `PropVariantClear`.
     unsafe {
-        let raw_vt = from_mut(&mut *prop_variant).cast::<u16>();
-        *raw_vt = VT_BLOB.0;
-        let blob_size_ptr = raw_vt.cast::<u8>().add(8).cast::<u32>();
-        *blob_size_ptr = size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
-        let blob_data_ptr = raw_vt.cast::<u8>().add(16).cast::<*mut c_void>();
-        *blob_data_ptr = from_mut(&mut activation_params).cast();
+        let base = from_mut(&mut *prop_variant).cast::<u64>();
+        *base.cast::<u16>() = VT_BLOB.0;
+        *base.add(1).cast::<u32>() = size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
+        *base.add(2).cast::<*mut c_void>() = from_mut(&mut activation_params).cast();
     }
 
     let (tx, rx) = std_mpsc::sync_channel(1);
@@ -219,9 +218,9 @@ fn activate_system_loopback_client() -> Result<IAudioClient, MediaError> {
 
 fn run_wasapi_capture_loop(
     mode: AudioCaptureMode,
-    tx: mpsc::Sender<RawAudioFrame>,
-    warning_tx: Option<mpsc::UnboundedSender<String>>,
-    cancel: CancellationToken,
+    tx: &mpsc::Sender<RawAudioFrame>,
+    warning_tx: Option<&mpsc::UnboundedSender<String>>,
+    cancel: &CancellationToken,
 ) -> Result<(), MediaError> {
     // SAFETY: Initializes COM MTA for this dedicated capture thread; paired with `CoUninitialize`
     // after all COM interfaces drop at the end of the closure below.
@@ -241,7 +240,7 @@ fn run_wasapi_capture_loop(
                             %err,
                             "WASAPI process loopback unavailable; falling back to system global audio"
                         );
-                        if let Some(wtx) = &warning_tx {
+                        if let Some(wtx) = warning_tx {
                             let _ = wtx
                                 .send(rust_i18n::t!("warnings.audio_fallback_system").into_owned());
                         }
@@ -350,11 +349,12 @@ fn run_wasapi_capture_loop(
                     sample_accum.extend(std::iter::repeat_n(0.0f32, total_samples));
                 } else {
                     // SAFETY: WASAPI initialized with 32-bit stereo float guarantees `data_ptr` is
-                    // valid and aligned for `frames_to_read * 2` `f32` samples until `ReleaseBuffer`.
-                    let float_slice = unsafe {
-                        std::slice::from_raw_parts(data_ptr.cast::<f32>(), total_samples)
+                    // valid for `total_samples * size_of::<f32>()` bytes until `ReleaseBuffer`.
+                    let raw_bytes = unsafe {
+                        std::slice::from_raw_parts(data_ptr, total_samples * size_of::<f32>())
                     };
-                    sample_accum.extend_from_slice(float_slice);
+                    let (chunks, _) = raw_bytes.as_chunks::<4>();
+                    sample_accum.extend(chunks.iter().copied().map(f32::from_ne_bytes));
                 }
 
                 // SAFETY: Releases the exact `frames_to_read` returned by the paired `GetBuffer`.

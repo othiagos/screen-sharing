@@ -65,11 +65,11 @@ enum MfCommand {
     SetBitrate {
         target_bps: u32,
         max_bps: u32,
-        reply: std_mpsc::SyncSender<Result<(), MediaError>>,
+        reply: std_mpsc::SyncSender<()>,
     },
     SetTargetFps {
         fps: u8,
-        reply: std_mpsc::SyncSender<Result<(), MediaError>>,
+        reply: std_mpsc::SyncSender<()>,
     },
 }
 
@@ -121,7 +121,7 @@ impl MfH264Encoder {
 
         let worker = std::thread::Builder::new()
             .name("mf-h264-worker".to_string())
-            .spawn(move || run_mf_worker(fps, target_bps, max_bps, init_tx, cmd_rx))
+            .spawn(move || run_mf_worker(fps, target_bps, max_bps, &init_tx, &cmd_rx))
             .map_err(|e| {
                 MediaError::Codec(format!("Failed to spawn MF H.264 worker thread: {e}"))
             })?;
@@ -169,8 +169,8 @@ fn run_mf_worker(
     fps: u8,
     target_bps: u32,
     max_bps: u32,
-    init_tx: std_mpsc::SyncSender<Result<(), MediaError>>,
-    cmd_rx: std_mpsc::Receiver<MfCommand>,
+    init_tx: &std_mpsc::SyncSender<Result<(), MediaError>>,
+    cmd_rx: &std_mpsc::Receiver<MfCommand>,
 ) {
     // SAFETY: Runs on the dedicated `mf-h264-worker` thread; `_guard` outlives `inner`.
     let _guard = match unsafe { ComMfGuard::enter() } {
@@ -212,12 +212,12 @@ fn run_mf_worker(
                 max_bps,
                 reply,
             } => {
-                let res = inner.set_bitrate(target_bps, max_bps);
-                let _ = reply.send(res);
+                inner.set_bitrate(target_bps, max_bps);
+                let _ = reply.send(());
             }
             MfCommand::SetTargetFps { fps, reply } => {
-                let res = inner.set_target_fps(fps);
-                let _ = reply.send(res);
+                inner.set_target_fps(fps);
+                let _ = reply.send(());
             }
         }
     }
@@ -302,10 +302,10 @@ impl MfWorkerInner {
             }
 
             let activates = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
-            let mut activated: Option<IMFTransform> = None;
+            let mut selected_mft: Option<IMFTransform> = None;
             for act in activates.iter().flatten() {
                 if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
-                    activated = Some(mft);
+                    selected_mft = Some(mft);
                     break;
                 }
             }
@@ -314,7 +314,7 @@ impl MfWorkerInner {
             }
             CoTaskMemFree(Some(activates_ptr.cast()));
 
-            let transform = activated.ok_or_else(|| {
+            let transform = selected_mft.ok_or_else(|| {
                 MediaError::Codec("Failed activating any Hardware H.264 MFT".to_string())
             })?;
 
@@ -533,7 +533,7 @@ impl MfWorkerInner {
         }
     }
 
-    fn set_bitrate(&mut self, target_bps: u32, max_bps: u32) -> Result<(), MediaError> {
+    fn set_bitrate(&mut self, target_bps: u32, max_bps: u32) {
         let clamped_target = target_bps.clamp(200_000, 30_000_000);
         let clamped_max = max_bps.max(clamped_target).clamp(200_000, 35_000_000);
         let target_diff = (i64::from(clamped_target) - i64::from(self.bitrate_bps)).unsigned_abs();
@@ -541,7 +541,7 @@ impl MfWorkerInner {
         if target_diff * 20 <= u64::from(self.bitrate_bps.max(1))
             && max_diff * 20 <= u64::from(self.max_bitrate_bps.max(1))
         {
-            return Ok(());
+            return;
         }
         let prev_target = self.bitrate_bps;
         self.bitrate_bps = clamped_target;
@@ -566,13 +566,12 @@ impl MfWorkerInner {
                 }
             }
         }
-        Ok(())
     }
 
-    fn set_target_fps(&mut self, fps: u8) -> Result<(), MediaError> {
+    fn set_target_fps(&mut self, fps: u8) {
         let clamped = fps.clamp(1, 60);
         if clamped == self.fps {
-            return Ok(());
+            return;
         }
         self.fps = clamped;
         if let Some(api) = &self.codec_api {
@@ -586,7 +585,6 @@ impl MfWorkerInner {
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop));
             }
         }
-        Ok(())
     }
 }
 
@@ -639,11 +637,11 @@ impl VideoEncoder for MfH264Encoder {
             target_bps,
             max_bps,
             reply,
-        })?
+        })
     }
 
     fn set_target_fps(&mut self, fps: u8) -> Result<(), MediaError> {
-        self.send_command(|reply| MfCommand::SetTargetFps { fps, reply })?
+        self.send_command(|reply| MfCommand::SetTargetFps { fps, reply })
     }
 
     fn backend_name(&self) -> &'static str {

@@ -330,7 +330,7 @@ struct WgcSession {
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
     frame_pool: Direct3D11CaptureFramePool,
-    _session: GraphicsCaptureSession,
+    session: GraphicsCaptureSession,
     staging: StagingTexture,
     last_bgra: Vec<u8>,
     width: u32,
@@ -420,7 +420,7 @@ impl WgcSession {
                 context,
                 winrt_device,
                 frame_pool,
-                _session: session,
+                session,
                 staging: StagingTexture::default(),
                 last_bgra: Vec::new(),
                 width: 0,
@@ -488,7 +488,7 @@ impl WgcSession {
 
 impl Drop for WgcSession {
     fn drop(&mut self) {
-        let _ = self._session.Close();
+        let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
 }
