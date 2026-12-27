@@ -48,6 +48,9 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
         return pw_devices;
     }
 
+    #[cfg(target_os = "windows")]
+    crate::media::audio_out::ensure_windows_cpal_com_mta_anchor();
+
     let host = cpal::default_host();
     let Ok(devices) = host.input_devices() else {
         return Vec::new();
@@ -847,6 +850,9 @@ fn run_voice_input_supervisor(
     ) {
         return;
     }
+
+    #[cfg(target_os = "windows")]
+    let _com_guard = crate::media::audio_out::WindowsComMtaGuard::enter();
 
     let host = cpal::default_host();
     let mut retry_backoff = INITIAL_RETRY_BACKOFF;

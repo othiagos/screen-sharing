@@ -304,6 +304,9 @@ impl PeerAudioMixer {
             return pw_devices;
         }
 
+        #[cfg(target_os = "windows")]
+        ensure_windows_cpal_com_mta_anchor();
+
         let host = cpal::default_host();
         let Ok(devices) = host.output_devices() else {
             return Vec::new();
@@ -527,10 +530,10 @@ impl PeerAudioMixer {
             .map(|t| (t.buffer.len(), t.primed, t.plc_generated, t.decoded_packets))
     }
 
-    /// Creates a mixer with hardware audio output suppressed for deterministic unit tests.
-    #[cfg(test)]
+    /// Creates a mixer with hardware audio output suppressed for headless integration and unit
+    /// tests (decodes, jitters, and mixes audio in memory without opening an OS audio device).
     #[must_use]
-    pub(crate) fn new_headless(cancel: CancellationToken) -> Self {
+    pub fn new_headless(cancel: CancellationToken) -> Self {
         Self {
             state: Arc::new(Mutex::new(MixerState::default())),
             started: Arc::new(AtomicBool::new(true)),
@@ -763,14 +766,93 @@ impl StereoResampler {
     }
 }
 
+/// Ensures `cpal`'s process-global WASAPI `IMMDeviceEnumerator` is initialized inside a
+/// long-lived Windows COM MTA apartment rather than an ephemeral worker thread's STA.
+///
+/// Without this anchor, if the first thread that touches `cpal` exits and calls
+/// `CoUninitialize()`, its STA apartment is destroyed while `cpal`'s static `ENUMERATOR` still
+/// points to it, causing `STATUS_ACCESS_VIOLATION` (`0xc0000005`) on subsequent cross-thread
+/// WASAPI device queries.
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_windows_cpal_com_mta_anchor() {
+    use std::sync::OnceLock;
+
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    static MTA_ANCHOR: OnceLock<()> = OnceLock::new();
+    MTA_ANCHOR.get_or_init(|| {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let spawned = std::thread::Builder::new()
+            .name("wasapi-com-mta-anchor".to_string())
+            .spawn(move || {
+                // SAFETY: Initializes the process-wide COM MTA on this daemon thread and keeps
+                // the MTA reference count alive for the lifetime of the process while priming
+                // `cpal`'s static `IMMDeviceEnumerator` inside the MTA.
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                let _ = cpal::default_host().default_output_device();
+                let _ = ready_tx.send(());
+                loop {
+                    std::thread::park();
+                }
+            });
+        if spawned.is_ok() {
+            let _ = ready_rx.recv();
+        }
+    });
+}
+
+/// RAII guard joining a background Windows audio thread to the process-wide COM MTA before
+/// interacting with `cpal` WASAPI.
+#[cfg(target_os = "windows")]
+pub(crate) struct WindowsComMtaGuard {
+    initialized: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsComMtaGuard {
+    pub(crate) fn enter() -> Self {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+        ensure_windows_cpal_com_mta_anchor();
+        // SAFETY: Joins this background thread to the process-wide COM MTA; `Drop` calls
+        // `CoUninitialize` only when `CoInitializeEx` succeeded on this thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            initialized: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsComMtaGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Com::CoUninitialize;
+
+        if self.initialized {
+            // SAFETY: Balances the successful `CoInitializeEx` on this exact thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 struct CpalOutputBackend {
     host: cpal::Host,
+    #[cfg(target_os = "windows")]
+    _com_guard: WindowsComMtaGuard,
 }
 
 impl CpalOutputBackend {
     fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        let com_guard = WindowsComMtaGuard::enter();
         Self {
             host: cpal::default_host(),
+            #[cfg(target_os = "windows")]
+            _com_guard: com_guard,
         }
     }
 

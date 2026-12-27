@@ -40,7 +40,7 @@ async fn connect_peer(
 ) -> anyhow::Result<PeerHarness> {
     let cancel = CancellationToken::new();
     let video_store = PeerVideoStore::new();
-    let audio_mixer = PeerAudioMixer::new(cancel.clone());
+    let audio_mixer = PeerAudioMixer::new_headless(cancel.clone());
     let receiver = PeerMediaReceiver::new(Arc::clone(&video_store), audio_mixer.clone());
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
