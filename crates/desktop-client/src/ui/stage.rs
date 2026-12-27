@@ -1,13 +1,15 @@
+use crate::config::VoiceActivationMode;
 use crate::i18n::video_mode_label;
 use crate::ui::app_view::{AppView, StageLayout, render_update_button};
 use crate::ui::video_surface::{
     VideoSlot, VideoTileKey, VideoTileOptions, VideoTileStats, format_friendly_resolution,
     friendly_throttle_message, is_significant_throttle, render_video_tile,
 };
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::{ActiveTheme, Disableable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, RenderImage, SharedString,
@@ -402,6 +404,7 @@ pub fn render_stage(
         );
 
     let active_warning = app.active_warning();
+    let speaking_green = hsla(0.38, 0.72, 0.45, 1.0);
 
     let peer_cards: Vec<_> = app
         .peers
@@ -412,6 +415,21 @@ pub fn render_stage(
             let is_local = app.local_peer_id == Some(peer_id);
             let is_live = peer.active_stream.is_some();
             let is_sub = app.subscribed_peers.contains(&peer_id);
+            let is_speaking = if is_local {
+                app.local_speaking
+            } else {
+                app.speaking_peers.contains(&peer_id)
+            };
+            let peer_voice_muted = if is_local {
+                app.voice_muted
+            } else {
+                peer.voice.muted
+            };
+            let peer_voice_deafened = if is_local {
+                app.voice_deafened
+            } else {
+                peer.voice.deafened
+            };
             let stream_desc = peer.active_stream.as_ref().map(|m| {
                 format!(
                     "{} • {}",
@@ -419,7 +437,15 @@ pub fn render_stage(
                     video_mode_label(m.fps),
                 )
             });
-            let audio_state = app.peer_sliders.get(&peer_id).cloned();
+            let voice_state = app.peer_voice_sliders.get(&peer_id).cloned();
+            let stream_audio_state = app.peer_sliders.get(&peer_id).cloned();
+            let card_border = if is_speaking {
+                speaking_green
+            } else if is_sub {
+                accent
+            } else {
+                border
+            };
 
             v_flex()
                 .id(("peer-card", ix))
@@ -428,39 +454,75 @@ pub fn render_stage(
                 .rounded(cx.theme().radius)
                 .bg(bg)
                 .border_1()
-                .border_color(if is_sub { accent } else { border })
+                .border_color(card_border)
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(fg)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(if is_local {
-                                    t!("stage.you_suffix", name = peer.nickname.as_str())
-                                        .into_owned()
-                                } else {
-                                    peer.nickname.clone()
-                                }),
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap_1p5()
+                                .items_center()
+                                .child(div().w(px(8.)).h(px(8.)).flex_shrink_0().rounded_full().bg(
+                                    if is_speaking {
+                                        speaking_green
+                                    } else if peer_voice_deafened || peer_voice_muted {
+                                        danger
+                                    } else {
+                                        muted
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(if is_local {
+                                            t!("stage.you_suffix", name = peer.nickname.as_str())
+                                                .into_owned()
+                                        } else {
+                                            peer.nickname.clone()
+                                        }),
+                                ),
                         )
-                        .when(is_live, |el| {
-                            el.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(cx.theme().radius)
-                                    .bg(danger)
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(gpui_kit::white())
-                                    .child(t!("stage.live_badge").into_owned()),
-                            )
-                        }),
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .items_center()
+                                .when(peer_voice_muted, |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(danger)
+                                            .child(Icon::new(LucideIcon::MicOff).size(px(14.))),
+                                    )
+                                })
+                                .when(peer_voice_deafened, |el| {
+                                    el.child(
+                                        div().text_color(danger).child(
+                                            Icon::new(LucideIcon::HeadphoneOff).size(px(14.)),
+                                        ),
+                                    )
+                                })
+                                .when(is_live, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(cx.theme().radius)
+                                            .bg(danger)
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .text_color(gpui_kit::white())
+                                            .child(t!("stage.live_badge").into_owned()),
+                                    )
+                                }),
+                        ),
                 )
                 .when_some(stream_desc, |el, desc| {
                     el.child(div().text_xs().text_color(muted).child(desc))
@@ -487,23 +549,95 @@ pub fn render_stage(
                     }))
                 })
                 .when(!is_local, |el| {
-                    el.when_some(audio_state, |row, audio| {
+                    el.when_some(voice_state, |row, voice| {
+                        let voice_tip = t!("voice.peer_voice_tooltip").into_owned();
+                        let voice_btn = if voice.muted {
+                            Button::new(("voice-mute-btn", ix))
+                                .compact()
+                                .danger()
+                                .icon(LucideIcon::MicOff)
+                                .tooltip(voice_tip.clone())
+                                .accessibility_label(voice_tip)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_peer_voice_mute(peer_id, cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            Button::new(("voice-mute-btn", ix))
+                                .compact()
+                                .outline()
+                                .icon(LucideIcon::Mic)
+                                .tooltip(voice_tip.clone())
+                                .accessibility_label(voice_tip)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_peer_voice_mute(peer_id, cx);
+                                }))
+                                .into_any_element()
+                        };
                         row.child(
                             h_flex()
-                                .gap_2()
+                                .gap_1p5()
                                 .items_center()
+                                .child(voice_btn)
                                 .child(
-                                    Button::new(("mute-btn", ix))
-                                        .compact()
-                                        .outline()
-                                        .label(if audio.muted {
-                                            t!("stage.muted").into_owned()
-                                        } else {
-                                            t!("stage.sound").into_owned()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_peer_mute(peer_id, cx);
-                                        })),
+                                    div()
+                                        .w(px(42.))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(t!("voice.peer_voice_label").into_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Slider::new(&voice.slider).horizontal()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("{}%", voice.volume_pct)),
+                                ),
+                        )
+                    })
+                })
+                .when(!is_local && is_sub, |el| {
+                    el.when_some(stream_audio_state, |row, audio| {
+                        let stream_tip = t!("voice.peer_stream_tooltip").into_owned();
+                        let stream_btn = if audio.muted {
+                            Button::new(("mute-btn", ix))
+                                .compact()
+                                .danger()
+                                .icon(LucideIcon::VolumeX)
+                                .tooltip(stream_tip.clone())
+                                .accessibility_label(stream_tip)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_peer_mute(peer_id, cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            Button::new(("mute-btn", ix))
+                                .compact()
+                                .outline()
+                                .icon(LucideIcon::Volume2)
+                                .tooltip(stream_tip.clone())
+                                .accessibility_label(stream_tip)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_peer_mute(peer_id, cx);
+                                }))
+                                .into_any_element()
+                        };
+                        row.child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(stream_btn)
+                                .child(
+                                    div()
+                                        .w(px(42.))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(t!("voice.peer_stream_label").into_owned()),
                                 )
                                 .child(
                                     div()
@@ -512,7 +646,7 @@ pub fn render_stage(
                                 )
                                 .child(
                                     div()
-                                        .w(px(40.))
+                                        .w(px(36.))
                                         .text_xs()
                                         .text_color(muted)
                                         .child(format!("{}%", audio.volume_pct)),
@@ -523,28 +657,190 @@ pub fn render_stage(
         })
         .collect();
 
+    let local_voice_status = if app.voice_device_error.is_some() {
+        t!("voice.no_microphone").into_owned()
+    } else if app.voice_deafened {
+        t!("voice.deafened_status").into_owned()
+    } else if app.voice_muted {
+        t!("voice.muted_status").into_owned()
+    } else if app.config.voice_activation_mode == VoiceActivationMode::PushToTalk {
+        let key_upper = app.config.voice_ptt_key.to_ascii_uppercase();
+        t!("voice.ptt_status", key = key_upper.as_str()).into_owned()
+    } else {
+        t!("voice.connected").into_owned()
+    };
+
+    let local_mic_tip = if app.voice_muted {
+        t!("voice.unmute_mic_tooltip").into_owned()
+    } else {
+        t!("voice.mute_mic_tooltip").into_owned()
+    };
+    let local_deafen_tip = if app.voice_deafened {
+        t!("voice.undeafen_tooltip").into_owned()
+    } else {
+        t!("voice.deafen_tooltip").into_owned()
+    };
+    let settings_tip = t!("voice.settings_tooltip").into_owned();
+
+    let mic_button = if app.voice_muted {
+        Button::new("btn-self-mic")
+            .compact()
+            .danger()
+            .icon(LucideIcon::MicOff)
+            .tooltip(local_mic_tip.clone())
+            .accessibility_label(local_mic_tip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_local_voice_mute(cx);
+            }))
+            .into_any_element()
+    } else {
+        Button::new("btn-self-mic")
+            .compact()
+            .outline()
+            .icon(LucideIcon::Mic)
+            .tooltip(local_mic_tip.clone())
+            .accessibility_label(local_mic_tip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_local_voice_mute(cx);
+            }))
+            .into_any_element()
+    };
+
+    let deafen_button = if app.voice_deafened {
+        Button::new("btn-self-deafen")
+            .compact()
+            .danger()
+            .icon(LucideIcon::HeadphoneOff)
+            .tooltip(local_deafen_tip.clone())
+            .accessibility_label(local_deafen_tip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_local_voice_deafen(cx);
+            }))
+            .into_any_element()
+    } else {
+        Button::new("btn-self-deafen")
+            .compact()
+            .outline()
+            .icon(LucideIcon::Headphones)
+            .tooltip(local_deafen_tip.clone())
+            .accessibility_label(local_deafen_tip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_local_voice_deafen(cx);
+            }))
+            .into_any_element()
+    };
+
+    let voice_dock = h_flex()
+        .px_3()
+        .py_2p5()
+        .gap_2()
+        .justify_between()
+        .items_center()
+        .bg(bg)
+        .border_t_1()
+        .border_color(border)
+        .child(
+            h_flex()
+                .min_w_0()
+                .flex_1()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(10.))
+                        .h(px(10.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if app.local_speaking {
+                            speaking_green
+                        } else if app.voice_device_error.is_some()
+                            || app.voice_deafened
+                            || app.voice_muted
+                        {
+                            danger
+                        } else {
+                            muted
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .text_color(fg)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(app.config.nickname.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if app.voice_device_error.is_some() {
+                                    danger
+                                } else if app.local_speaking {
+                                    speaking_green
+                                } else {
+                                    muted
+                                })
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(local_voice_status),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .child(mic_button)
+                .child(deafen_button)
+                .child(
+                    Button::new("btn-voice-settings")
+                        .compact()
+                        .ghost()
+                        .icon(LucideIcon::Settings)
+                        .tooltip(settings_tip.clone())
+                        .accessibility_label(settings_tip)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_voice_settings(window, cx);
+                        })),
+                ),
+        );
+
     let sidebar = v_flex()
         .w(px(295.))
         .h_full()
         .bg(secondary)
         .border_r_1()
         .border_color(border)
-        .p_3()
-        .gap_3()
         .child(
-            div()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::BOLD)
-                .text_color(muted)
-                .child(t!("stage.participants_header", count = app.peers.len()).into_owned()),
-        )
-        .child(
-            div()
-                .id("sidebar-peers-scroll")
+            v_flex()
                 .flex_1()
-                .overflow_y_scroll()
-                .child(v_flex().gap_2().children(peer_cards)),
-        );
+                .min_h_0()
+                .p_3()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(muted)
+                        .child(
+                            t!("stage.participants_header", count = app.peers.len()).into_owned(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("sidebar-peers-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .child(v_flex().gap_2().children(peer_cards)),
+                ),
+        )
+        .child(voice_dock);
 
     let main_video_area = if stage_keys.is_empty() && has_local_broadcast {
         let fallback_source = t!("stage.active_capture_fallback").into_owned();

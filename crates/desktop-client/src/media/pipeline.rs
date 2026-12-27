@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::media::adaptive::{AdaptiveBitrateController, AdaptiveInputs};
-use crate::media::audio_out::{OpusAudioEncoder, PeerAudioMixer};
+use crate::media::audio_out::{AudioTrackKind, OpusAudioEncoder, PeerAudioMixer};
 use crate::media::default_os_audio_capturer;
 use crate::media::tile444::Tile444VideoDecoder;
 use crate::media::traits::{
@@ -224,7 +224,7 @@ pub struct PeerMediaReceiver {
     video_store: Arc<PeerVideoStore>,
     audio_mixer: PeerAudioMixer,
     decoders: Mutex<HashMap<PeerId, PeerDecoderHandle>>,
-    ignored_peers: Mutex<HashSet<PeerId>>,
+    ignored_stream_peers: Mutex<HashSet<PeerId>>,
     sfu_handle: Mutex<Option<SfuClient>>,
     on_frame_notify: Mutex<Option<FrameNotifier>>,
     feedback_state: Mutex<HashMap<PeerId, PeerFeedbackWindow>>,
@@ -238,7 +238,7 @@ impl PeerMediaReceiver {
             video_store,
             audio_mixer,
             decoders: Mutex::new(HashMap::new()),
-            ignored_peers: Mutex::new(HashSet::new()),
+            ignored_stream_peers: Mutex::new(HashSet::new()),
             sfu_handle: Mutex::new(None),
             on_frame_notify: Mutex::new(None),
             feedback_state: Mutex::new(HashMap::new()),
@@ -255,15 +255,27 @@ impl PeerMediaReceiver {
         *self.on_frame_notify.lock() = Some(cb);
     }
 
-    /// Clears any ignored marker and stale audio track before subscribing to `peer_id`.
+    /// Clears any ignored stream marker and stale stream-audio track before subscribing to `peer_id`.
     pub fn begin_peer(&self, peer_id: PeerId) {
-        self.ignored_peers.lock().remove(&peer_id);
-        self.audio_mixer.remove_peer(peer_id);
+        self.ignored_stream_peers.lock().remove(&peer_id);
+        self.audio_mixer
+            .remove_peer_track(peer_id, AudioTrackKind::Stream);
     }
 
-    /// Stops decoding and clears buffered media state for a single remote `peer_id`.
+    /// Stops decoding screen video and stream audio for `peer_id` while keeping room voice chat alive.
     pub fn stop_peer(&self, peer_id: PeerId) {
-        self.ignored_peers.lock().insert(peer_id);
+        self.ignored_stream_peers.lock().insert(peer_id);
+        if let Some(handle) = self.decoders.lock().remove(&peer_id) {
+            handle.cancel.cancel();
+        }
+        self.video_store.remove_peer(peer_id);
+        self.audio_mixer
+            .remove_peer_track(peer_id, AudioTrackKind::Stream);
+    }
+
+    /// Stops video decoding and clears both stream and voice audio tracks when a peer leaves the room.
+    pub fn remove_peer_completely(&self, peer_id: PeerId) {
+        self.ignored_stream_peers.lock().remove(&peer_id);
         if let Some(handle) = self.decoders.lock().remove(&peer_id) {
             handle.cancel.cancel();
         }
@@ -273,7 +285,7 @@ impl PeerMediaReceiver {
 
     /// Stops all peer decoder workers and clears all video and audio buffers.
     pub fn stop_all(&self) {
-        self.ignored_peers.lock().clear();
+        self.ignored_stream_peers.lock().clear();
         let mut guard = self.decoders.lock();
         for (_, handle) in guard.drain() {
             handle.cancel.cancel();
@@ -456,7 +468,7 @@ impl PeerMediaReceiver {
 
 impl MediaSink for PeerMediaReceiver {
     fn on_video_frame(&self, header: VideoFrameHeader, payload: Bytes) {
-        if self.ignored_peers.lock().contains(&header.sender_id) {
+        if self.ignored_stream_peers.lock().contains(&header.sender_id) {
             return;
         }
         let sender = self.get_or_spawn_decoder(header.sender_id);
@@ -469,11 +481,24 @@ impl MediaSink for PeerMediaReceiver {
     }
 
     fn on_audio_packet(&self, header: AudioPacketHeader, payload: Bytes) {
-        if self.ignored_peers.lock().contains(&header.sender_id) {
+        if header.is_voice() {
+            self.audio_mixer.push_opus_packet_for(
+                header.sender_id,
+                AudioTrackKind::Voice,
+                header.audio_seq,
+                &payload,
+            );
             return;
         }
-        self.audio_mixer
-            .push_opus_packet(header.sender_id, header.audio_seq, &payload);
+        if self.ignored_stream_peers.lock().contains(&header.sender_id) {
+            return;
+        }
+        self.audio_mixer.push_opus_packet_for(
+            header.sender_id,
+            AudioTrackKind::Stream,
+            header.audio_seq,
+            &payload,
+        );
     }
 }
 

@@ -1,8 +1,8 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, VoiceActivationMode};
 use crate::i18n::AppLocale;
 use crate::media::{
-    BroadcastStats, LocalBroadcastSession, MediaError, PeerAudioMixer, PeerMediaReceiver,
-    PeerVideoStore,
+    AudioTrackKind, BroadcastStats, LocalBroadcastSession, LocalVoiceSession, MediaError,
+    PeerAudioMixer, PeerMediaReceiver, PeerVideoStore, VoiceRuntimeSettings,
 };
 use crate::net::{
     ConnectOutcome, ConnectRequest, DisconnectKind, NetworkError, SfuClient, SfuEvent, connect_sfu,
@@ -11,6 +11,10 @@ use crate::ui::lobby::{LobbyEntities, TofuPromptState, render_lobby};
 use crate::ui::picker_modal::{PickerModalEvent, PickerModalState, open_picker_dialog};
 use crate::ui::stage::render_stage;
 use crate::ui::video_surface::{VideoSlot, VideoTileKey};
+use crate::ui::voice_settings_modal::{
+    VoiceSettingsEvent, VoiceSettingsModalState, VoiceSettingsSnapshot, open_voice_settings_dialog,
+};
+use crate::ui::{apply_app_theme, dialog_scrim_color};
 use crate::updater::{
     ApplyOutcome, STARTUP_CHECK_DELAY, StagedUpdate, apply_staged_update,
     check_and_stage_update_default,
@@ -18,11 +22,14 @@ use crate::updater::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, Disableable as _, Theme, ThemeMode, WindowExt as _};
+use gpui_kit::component::{
+    ActiveTheme, Disableable as _, ThemeMode, WindowExt as _, window_corner_radii,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage, Styled,
-    Subscription, Window, div, px,
+    KeyDownEvent, KeyUpEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage,
+    Styled, Subscription, Window, div, px,
 };
 use rust_i18n::t;
 use shared_protocol::{ControlErrorCode, PeerId, PeerInfo, StreamConfig};
@@ -172,6 +179,15 @@ pub struct AppView {
     pub(crate) peers: Vec<PeerInfo>,
     pub(crate) subscribed_peers: HashSet<PeerId>,
     pub(crate) peer_sliders: HashMap<PeerId, PeerAudioUiState>,
+    pub(crate) peer_voice_sliders: HashMap<PeerId, PeerAudioUiState>,
+    pub(crate) local_voice: Option<Arc<LocalVoiceSession>>,
+    pub(crate) voice_muted: bool,
+    pub(crate) voice_deafened: bool,
+    pre_deafen_muted: bool,
+    pub(crate) local_speaking: bool,
+    pub(crate) speaking_peers: HashSet<PeerId>,
+    pub(crate) voice_device_error: Option<String>,
+    ptt_held: bool,
     pub(crate) video_slots: HashMap<PeerId, VideoSlot>,
     pub(crate) local_preview_slot: VideoSlot,
     stale_images: Vec<Arc<RenderImage>>,
@@ -187,11 +203,13 @@ pub struct AppView {
     pub(crate) rtt_ms: Option<u32>,
     pub(crate) broadcast_stats: Option<BroadcastStats>,
     picker_state: Option<(Entity<PickerModalState>, Subscription)>,
+    voice_settings_state: Option<(Entity<VoiceSettingsModalState>, Subscription)>,
     pub(crate) ready_update: Option<StagedUpdate>,
     pub(crate) is_applying_update: bool,
     connect_generation: u64,
     pump_active: bool,
     focus_handle: FocusHandle,
+    _window_active_sub: Subscription,
 }
 
 pub(crate) fn render_update_button(app: &AppView, cx: &mut Context<AppView>) -> Option<Button> {
@@ -229,12 +247,23 @@ impl AppView {
         let session_cancel = CancellationToken::new();
         let video_store = PeerVideoStore::new();
         let audio_mixer = PeerAudioMixer::new(session_cancel.clone());
+        audio_mixer.set_output_device(config.voice_output_device.clone());
+        audio_mixer.set_deafened(config.voice_deafened);
         let media_receiver = PeerMediaReceiver::new(Arc::clone(&video_store), audio_mixer.clone());
         let frame_notify_flag = Arc::new(AtomicBool::new(false));
         let notify_flag = Arc::clone(&frame_notify_flag);
         media_receiver.set_frame_notifier(Arc::new(move || {
             notify_flag.store(true, Ordering::Release);
         }));
+
+        let voice_deafened = config.voice_deafened;
+        let voice_muted = config.voice_muted || voice_deafened;
+        let pre_deafen_muted = if voice_deafened { false } else { voice_muted };
+        let window_active_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.set_ptt_held(false, cx);
+            }
+        });
 
         let view = Self {
             tokio_rt,
@@ -266,6 +295,15 @@ impl AppView {
             peers: Vec::new(),
             subscribed_peers: HashSet::new(),
             peer_sliders: HashMap::new(),
+            peer_voice_sliders: HashMap::new(),
+            local_voice: None,
+            voice_muted,
+            voice_deafened,
+            pre_deafen_muted,
+            local_speaking: false,
+            speaking_peers: HashSet::new(),
+            voice_device_error: None,
+            ptt_held: false,
             video_slots: HashMap::new(),
             local_preview_slot: VideoSlot::default(),
             stale_images: Vec::new(),
@@ -280,11 +318,13 @@ impl AppView {
             rtt_ms: None,
             broadcast_stats: None,
             picker_state: None,
+            voice_settings_state: None,
             ready_update: None,
             is_applying_update: false,
             connect_generation: 0,
             pump_active: false,
             focus_handle: cx.focus_handle(),
+            _window_active_sub: window_active_sub,
         };
         view.spawn_startup_update_check(cx);
         view
@@ -341,11 +381,16 @@ impl AppView {
         let app_handle = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, _, cx| {
-            let handle = app_handle.clone();
+            let handle_close = app_handle.clone();
+            let handle_cancel = app_handle.clone();
+            let handle_confirm = app_handle.clone();
             dialog
                 .title(title.clone())
                 .width(px(460.))
                 .centered()
+                .on_close(move |_, _, cx| {
+                    let _ = handle_close.update(cx, |_, cx| cx.notify());
+                })
                 .child(
                     div()
                         .text_sm()
@@ -358,8 +403,9 @@ impl AppView {
                             Button::new("update-dialog-cancel")
                                 .ghost()
                                 .label(t!("update.confirm_cancel").into_owned())
-                                .on_click(|_, window, cx| {
+                                .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
+                                    let _ = handle_cancel.update(cx, |_, cx| cx.notify());
                                 }),
                         )
                         .child(
@@ -368,16 +414,21 @@ impl AppView {
                                 .label(t!("update.confirm_restart").into_owned())
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ = handle.update(cx, |app, cx| {
+                                    let _ = handle_confirm.update(cx, |app, cx| {
                                         app.begin_apply_update(cx);
+                                        cx.notify();
                                     });
                                 }),
                         ),
                 )
         });
+        cx.notify();
     }
 
     fn shutdown_active_session(&mut self) {
+        if let Some(voice) = self.local_voice.take() {
+            voice.stop();
+        }
         if let Some(sfu) = self.sfu_client.take() {
             if let Some(broadcast) = self.local_broadcast.take() {
                 broadcast.stop(&sfu);
@@ -472,7 +523,7 @@ impl AppView {
         } else {
             ThemeMode::Light
         };
-        Theme::change(mode, None, cx);
+        apply_app_theme(mode, cx);
         cx.notify();
     }
 
@@ -662,12 +713,146 @@ impl AppView {
             PickerModalEvent::Start { config, label } => {
                 this.picker_state = None;
                 this.start_local_broadcast(config, label.clone(), cx);
+                cx.notify();
             }
             PickerModalEvent::Cancelled => {
                 this.picker_state = None;
+                cx.notify();
             }
         });
         self.picker_state = Some((modal, sub));
+        cx.notify();
+    }
+
+    pub(crate) fn open_voice_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // In the Lobby, spin up a temporary monitor-only LocalVoiceSession so the live mic meter
+        // works before joining any room; it is stopped automatically when the dialog closes.
+        if self.local_voice.is_none() {
+            let mut runtime_cfg = VoiceRuntimeSettings::from_config(&self.config);
+            runtime_cfg.muted = self.voice_muted;
+            runtime_cfg.deafened = self.voice_deafened;
+            self.local_voice = Some(Arc::new(LocalVoiceSession::start(
+                self.sfu_client.clone(),
+                runtime_cfg,
+            )));
+        }
+
+        let voice_ref = self.local_voice.clone();
+        let meter_reader = Arc::new(move || match &voice_ref {
+            Some(session) => (session.input_level_normalized(), session.device_error()),
+            None => (0.0, None),
+        });
+
+        let modal = open_voice_settings_dialog(&self.config, meter_reader, window, cx);
+        let sub = cx.subscribe(&modal, |this, _, ev: &VoiceSettingsEvent, cx| match ev {
+            VoiceSettingsEvent::Changed(snapshot) => {
+                this.apply_voice_settings_snapshot(snapshot, cx);
+            }
+            VoiceSettingsEvent::Closed => {
+                this.voice_settings_state = None;
+                if this.screen == AppScreen::Lobby
+                    && let Some(voice) = this.local_voice.take()
+                {
+                    voice.stop();
+                }
+                cx.notify();
+            }
+        });
+        self.voice_settings_state = Some((modal, sub));
+        cx.notify();
+    }
+
+    fn apply_voice_settings_snapshot(
+        &mut self,
+        snapshot: &VoiceSettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.config
+            .voice_input_device
+            .clone_from(&snapshot.input_device);
+        self.config
+            .voice_output_device
+            .clone_from(&snapshot.output_device);
+        self.config.voice_activation_mode = snapshot.activation_mode;
+        self.config.voice_vad_threshold_db = snapshot.vad_threshold_db;
+        self.config.voice_ptt_key.clone_from(&snapshot.ptt_key);
+        self.config.voice_noise_suppression = snapshot.noise_suppression;
+        self.config.voice_input_gain_pct = snapshot.input_gain_pct;
+        let _ = self.config.save();
+
+        self.audio_mixer
+            .set_output_device(self.config.voice_output_device.clone());
+        self.sync_local_voice_settings();
+        if self.config.voice_activation_mode != VoiceActivationMode::PushToTalk {
+            self.set_ptt_held(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_local_voice_settings(&self) {
+        if let Some(voice) = &self.local_voice {
+            let mut runtime_cfg = VoiceRuntimeSettings::from_config(&self.config);
+            runtime_cfg.muted = self.voice_muted;
+            runtime_cfg.deafened = self.voice_deafened;
+            voice.update_settings(runtime_cfg);
+        }
+    }
+
+    pub(crate) fn toggle_local_voice_mute(&mut self, cx: &mut Context<Self>) {
+        if self.voice_deafened {
+            // Unmuting while deafened also restores audio output.
+            self.voice_deafened = false;
+            self.voice_muted = false;
+        } else {
+            self.voice_muted = !self.voice_muted;
+        }
+        self.pre_deafen_muted = self.voice_muted;
+        self.persist_and_broadcast_voice_state(cx);
+    }
+
+    pub(crate) fn toggle_local_voice_deafen(&mut self, cx: &mut Context<Self>) {
+        if self.voice_deafened {
+            self.voice_deafened = false;
+            self.voice_muted = self.pre_deafen_muted;
+        } else {
+            self.pre_deafen_muted = self.voice_muted;
+            self.voice_deafened = true;
+            self.voice_muted = true;
+        }
+        self.persist_and_broadcast_voice_state(cx);
+    }
+
+    fn persist_and_broadcast_voice_state(&mut self, cx: &mut Context<Self>) {
+        self.config.voice_muted = self.voice_muted;
+        self.config.voice_deafened = self.voice_deafened;
+        let _ = self.config.save();
+
+        self.audio_mixer.set_deafened(self.voice_deafened);
+        self.sync_local_voice_settings();
+        if let Some(sfu) = &self.sfu_client {
+            sfu.set_voice_state(self.voice_muted, self.voice_deafened);
+        }
+        if let Some(local_id) = self.local_peer_id
+            && let Some(peer) = self.peers.iter_mut().find(|p| p.peer_id == local_id)
+        {
+            peer.voice.muted = self.voice_muted;
+            peer.voice.deafened = self.voice_deafened;
+        }
+        if self.voice_muted {
+            self.local_speaking = false;
+        }
+        cx.notify();
+    }
+
+    fn set_ptt_held(&mut self, held: bool, cx: &mut Context<Self>) {
+        if self.ptt_held == held {
+            return;
+        }
+        self.ptt_held = held;
+        if let Some(voice) = &self.local_voice {
+            voice.set_ptt_held(held);
+        }
+        cx.notify();
     }
 
     fn start_local_broadcast(
@@ -913,41 +1098,88 @@ impl AppView {
     pub(crate) fn toggle_peer_mute(&mut self, peer_id: PeerId, cx: &mut Context<Self>) {
         if let Some(ui) = self.peer_sliders.get_mut(&peer_id) {
             ui.muted = !ui.muted;
-            self.audio_mixer.set_peer_muted(peer_id, ui.muted);
+            self.audio_mixer
+                .set_peer_track_muted(peer_id, AudioTrackKind::Stream, ui.muted);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_peer_voice_mute(&mut self, peer_id: PeerId, cx: &mut Context<Self>) {
+        if let Some(ui) = self.peer_voice_sliders.get_mut(&peer_id) {
+            ui.muted = !ui.muted;
+            self.audio_mixer
+                .set_peer_track_muted(peer_id, AudioTrackKind::Voice, ui.muted);
+            if let Some(sfu) = &self.sfu_client {
+                sfu.set_voice_peer_muted(peer_id, ui.muted);
+            }
+            if ui.muted {
+                self.speaking_peers.remove(&peer_id);
+            }
             cx.notify();
         }
     }
 
     fn ensure_peer_slider(&mut self, peer_id: PeerId, cx: &mut Context<Self>) {
-        if Some(peer_id) == self.local_peer_id || self.peer_sliders.contains_key(&peer_id) {
+        if Some(peer_id) == self.local_peer_id {
             return;
         }
-        let slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(200.0)
-                .step(5.0)
-                .default_value(100.0)
-        });
-        let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, cx| {
-            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = ev;
-            let pct = val.end().clamp(0.0, 200.0).round() as u32;
-            if let Some(st) = this.peer_sliders.get_mut(&peer_id) {
-                st.volume_pct = pct;
-            }
-            this.audio_mixer
-                .set_peer_volume(peer_id, (pct as f32) / 100.0);
-            cx.notify();
-        });
-        self.peer_sliders.insert(
-            peer_id,
+        self.peer_sliders.entry(peer_id).or_insert_with(|| {
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(200.0)
+                    .step(5.0)
+                    .default_value(100.0)
+            });
+            let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, cx| {
+                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = ev;
+                let pct = val.end().clamp(0.0, 200.0).round() as u32;
+                if let Some(st) = this.peer_sliders.get_mut(&peer_id) {
+                    st.volume_pct = pct;
+                }
+                this.audio_mixer.set_peer_track_volume(
+                    peer_id,
+                    AudioTrackKind::Stream,
+                    (pct as f32) / 100.0,
+                );
+                cx.notify();
+            });
             PeerAudioUiState {
                 slider,
                 volume_pct: 100,
                 muted: false,
                 _sub: Rc::new(sub),
-            },
-        );
+            }
+        });
+
+        self.peer_voice_sliders.entry(peer_id).or_insert_with(|| {
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(200.0)
+                    .step(5.0)
+                    .default_value(100.0)
+            });
+            let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, cx| {
+                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = ev;
+                let pct = val.end().clamp(0.0, 200.0).round() as u32;
+                if let Some(st) = this.peer_voice_sliders.get_mut(&peer_id) {
+                    st.volume_pct = pct;
+                }
+                this.audio_mixer.set_peer_track_volume(
+                    peer_id,
+                    AudioTrackKind::Voice,
+                    (pct as f32) / 100.0,
+                );
+                cx.notify();
+            });
+            PeerAudioUiState {
+                slider,
+                volume_pct: 100,
+                muted: false,
+                _sub: Rc::new(sub),
+            }
+        });
     }
 
     #[must_use]
@@ -990,12 +1222,18 @@ impl AppView {
     }
 
     fn reset_stage_state(&mut self, window: Option<&mut Window>, _cx: &mut Context<Self>) {
+        if let Some(voice) = self.local_voice.take() {
+            voice.stop();
+        }
         self.media_receiver.attach_sfu(None);
         self.media_receiver.stop_all();
         self.video_store.clear_local_preview();
         self.session_cancel.cancel();
         self.session_cancel = CancellationToken::new();
         self.audio_mixer = PeerAudioMixer::new(self.session_cancel.clone());
+        self.audio_mixer
+            .set_output_device(self.config.voice_output_device.clone());
+        self.audio_mixer.set_deafened(self.voice_deafened);
         self.media_receiver =
             PeerMediaReceiver::new(Arc::clone(&self.video_store), self.audio_mixer.clone());
         let flag = Arc::clone(&self.frame_notify_flag);
@@ -1027,6 +1265,11 @@ impl AppView {
         self.peers.clear();
         self.subscribed_peers.clear();
         self.peer_sliders.clear();
+        self.peer_voice_sliders.clear();
+        self.local_speaking = false;
+        self.speaking_peers.clear();
+        self.voice_device_error = None;
+        self.ptt_held = false;
         self.stage_layout = StageLayout::Grid;
         self.is_fullscreen = false;
         self.show_local_preview = false;
@@ -1073,6 +1316,24 @@ impl AppView {
                         }
                     }
                     let has_frames = app.frame_notify_flag.swap(false, Ordering::AcqRel);
+                    let mut voice_ui_changed = false;
+                    if app.screen == AppScreen::Stage {
+                        let local_spk = app.local_voice.as_ref().is_some_and(|v| v.is_speaking());
+                        if local_spk != app.local_speaking {
+                            app.local_speaking = local_spk;
+                            voice_ui_changed = true;
+                        }
+                        let remote_spk = app.audio_mixer.speaking_peers();
+                        if remote_spk != app.speaking_peers {
+                            app.speaking_peers = remote_spk;
+                            voice_ui_changed = true;
+                        }
+                        let dev_err = app.local_voice.as_ref().and_then(|v| v.device_error());
+                        if dev_err != app.voice_device_error {
+                            app.voice_device_error = dev_err;
+                            voice_ui_changed = true;
+                        }
+                    }
                     let stats_interval = if app.local_broadcast.is_some() {
                         Duration::from_millis(250)
                     } else {
@@ -1093,6 +1354,7 @@ impl AppView {
                         || unexpected_stopped
                         || overlay_changed
                         || has_frames
+                        || voice_ui_changed
                         || (periodic && app.screen == AppScreen::Stage)
                     {
                         cx.notify();
@@ -1148,6 +1410,20 @@ impl AppView {
                     for id in ids {
                         self.ensure_peer_slider(id, cx);
                     }
+                    if let Some(prev_voice) = self.local_voice.take() {
+                        prev_voice.stop();
+                    }
+                    let mut voice_cfg = VoiceRuntimeSettings::from_config(&self.config);
+                    voice_cfg.muted = self.voice_muted;
+                    voice_cfg.deafened = self.voice_deafened;
+                    self.local_voice = Some(Arc::new(LocalVoiceSession::start(
+                        self.sfu_client.clone(),
+                        voice_cfg,
+                    )));
+                    self.audio_mixer.set_deafened(self.voice_deafened);
+                    if let Some(sfu) = &self.sfu_client {
+                        sfu.set_voice_state(self.voice_muted, self.voice_deafened);
+                    }
                 }
                 SfuEvent::PeerJoined(peer) => {
                     let pid = peer.peer_id;
@@ -1162,7 +1438,9 @@ impl AppView {
                     self.peers.retain(|p| p.peer_id != peer_id);
                     self.subscribed_peers.remove(&peer_id);
                     self.peer_sliders.remove(&peer_id);
-                    self.media_receiver.stop_peer(peer_id);
+                    self.peer_voice_sliders.remove(&peer_id);
+                    self.speaking_peers.remove(&peer_id);
+                    self.media_receiver.remove_peer_completely(peer_id);
                     if matches!(self.stage_layout, StageLayout::Focus(VideoTileKey::Remote(id)) if id == peer_id)
                     {
                         self.stage_layout = StageLayout::Grid;
@@ -1180,6 +1458,11 @@ impl AppView {
                         {
                             self.stage_layout = StageLayout::Grid;
                         }
+                    }
+                }
+                SfuEvent::PeerVoiceStateUpdated { peer_id, voice } => {
+                    if let Some(p) = self.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                        p.voice = voice;
                     }
                 }
                 SfuEvent::RttUpdated { rtt_ms } => {
@@ -1225,6 +1508,9 @@ impl AppView {
 
 impl Drop for AppView {
     fn drop(&mut self) {
+        if let Some(voice) = self.local_voice.take() {
+            voice.stop();
+        }
         if let Some(sfu) = self.sfu_client.take() {
             if let Some(bc) = self.local_broadcast.take() {
                 bc.stop(&sfu);
@@ -1246,8 +1532,12 @@ impl Render for AppView {
             AppScreen::Lobby => render_lobby(self, window, cx).into_any_element(),
             AppScreen::Stage => render_stage(self, window, cx).into_any_element(),
         };
+        let show_dialog_scrim = window.has_active_dialog(cx);
+        let corner_radii = window_corner_radii(window, cx);
+        let scrim_color = dialog_scrim_color(cx.theme().is_dark());
 
         div()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -1275,9 +1565,55 @@ impl Render for AppView {
                         this.reveal_fullscreen_overlays(false);
                     }
                     cx.notify();
+                } else if this.screen == AppScreen::Stage
+                    && event.keystroke.modifiers.control
+                    && event.keystroke.modifiers.shift
+                    && event.keystroke.key.eq_ignore_ascii_case("m")
+                {
+                    this.toggle_local_voice_mute(cx);
+                } else if this.screen == AppScreen::Stage
+                    && event.keystroke.modifiers.control
+                    && event.keystroke.modifiers.shift
+                    && event.keystroke.key.eq_ignore_ascii_case("d")
+                {
+                    this.toggle_local_voice_deafen(cx);
+                } else if this.screen == AppScreen::Stage
+                    && this.config.voice_activation_mode == VoiceActivationMode::PushToTalk
+                    && this.voice_settings_state.is_none()
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform
+                    && event
+                        .keystroke
+                        .key
+                        .eq_ignore_ascii_case(&this.config.voice_ptt_key)
+                {
+                    this.set_ptt_held(true, cx);
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if this.ptt_held
+                    && event
+                        .keystroke
+                        .key
+                        .eq_ignore_ascii_case(&this.config.voice_ptt_key)
+                {
+                    this.set_ptt_held(false, cx);
                 }
             }))
             .child(body)
+            .when(show_dialog_scrim, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_tl(corner_radii.top_left)
+                        .rounded_tr(corner_radii.top_right)
+                        .rounded_bl(corner_radii.bottom_left)
+                        .rounded_br(corner_radii.bottom_right)
+                        .bg(scrim_color),
+                )
+            })
     }
 }
 

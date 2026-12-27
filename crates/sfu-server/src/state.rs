@@ -10,7 +10,7 @@ use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use shared_protocol::{
     ControlErrorCode, MAX_ADAPTIVE_BITRATE_BPS, MIN_ADAPTIVE_BITRATE_BPS, PeerId, PeerInfo, RoomId,
-    SFU_MINORITY_FLOOR_BPS, ServerControl, StreamMetadata, ThrottleReason,
+    SFU_MINORITY_FLOOR_BPS, ServerControl, StreamMetadata, ThrottleReason, VoicePeerState,
 };
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -19,7 +19,7 @@ use uuid::Uuid;
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(1500);
 const OUTLIER_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(4000);
 const VIDEO_QUEUE_CAPACITY: usize = 16;
-const AUDIO_QUEUE_CAPACITY: usize = 128;
+const AUDIO_QUEUE_CAPACITY: usize = 256;
 const UNCONSTRAINED_BPS: u32 = u32::MAX;
 const VIEWER_DECREASE_COOLDOWN: Duration = Duration::from_millis(700);
 const VIEWER_INCREASE_INTERVAL: Duration = Duration::from_millis(1500);
@@ -182,6 +182,7 @@ pub(crate) struct ConnectedPeer {
     pub(crate) video_tx: mpsc::Sender<OutboundMedia>,
     pub(crate) audio_tx: mpsc::Sender<OutboundMedia>,
     pub(crate) active_stream: RwLock<Option<StreamMetadata>>,
+    pub(crate) voice_state: RwLock<VoicePeerState>,
     pub(crate) slow_outbound_flag: AtomicBool,
     measured_video_bps: AtomicU32,
     rate_meter: Mutex<BitrateMeter>,
@@ -211,6 +212,7 @@ impl ConnectedPeer {
             video_tx,
             audio_tx,
             active_stream: RwLock::new(None),
+            voice_state: RwLock::new(VoicePeerState::default()),
             slow_outbound_flag: AtomicBool::new(false),
             measured_video_bps: AtomicU32::new(0),
             rate_meter: Mutex::new(BitrateMeter::default()),
@@ -228,6 +230,7 @@ impl ConnectedPeer {
             peer_id: self.peer_id,
             nickname: self.nickname.read().clone(),
             active_stream: self.active_stream.read().clone(),
+            voice: *self.voice_state.read(),
         }
     }
 
@@ -274,6 +277,8 @@ pub(crate) struct RoomState {
     pub(crate) peers: DashMap<PeerId, Arc<ConnectedPeer>>,
     /// Maps `broadcaster_id` -> Map of `viewer_id` -> `ViewerSubscription`.
     pub(crate) subscriptions: DashMap<PeerId, DashMap<PeerId, ViewerSubscription>>,
+    /// Pairs of `(listener_id, speaker_id)` where the listener locally muted the speaker's voice.
+    pub(crate) voice_mutes: DashMap<(PeerId, PeerId), ()>,
 }
 
 impl RoomState {
@@ -287,6 +292,7 @@ impl RoomState {
             password_hash,
             peers: DashMap::new(),
             subscriptions: DashMap::new(),
+            voice_mutes: DashMap::new(),
         }
     }
 
@@ -466,6 +472,7 @@ impl SfuState {
 
         if let Some(peer) = self.peers.get(&peer_id) {
             *peer.active_stream.write() = None;
+            *peer.voice_state.write() = VoicePeerState::default();
             peer.reset_broadcast_telemetry();
         }
 
@@ -475,6 +482,8 @@ impl SfuState {
 
         room.peers.remove(&peer_id);
         room.subscriptions.remove(&peer_id);
+        room.voice_mutes
+            .retain(|(listener, speaker), ()| *listener != peer_id && *speaker != peer_id);
         let mut affected_broadcasters = Vec::new();
         for mut sub_map in room.subscriptions.iter_mut() {
             if sub_map.value_mut().remove(&peer_id).is_some() {
@@ -871,6 +880,45 @@ impl SfuState {
         }
     }
 
+    pub(crate) fn set_voice_state(&self, peer_id: PeerId, muted: bool, deafened: bool) {
+        let voice = VoicePeerState {
+            muted: muted || deafened,
+            deafened,
+        };
+        if let Some(peer) = self.peers.get(&peer_id) {
+            *peer.voice_state.write() = voice;
+        }
+        let Some(room) = self.room_for_peer(peer_id) else {
+            return;
+        };
+        for entry in &room.peers {
+            if *entry.key() != peer_id {
+                entry
+                    .value()
+                    .send_control(ServerControl::PeerVoiceStateUpdated { peer_id, voice });
+            }
+        }
+    }
+
+    pub(crate) fn set_voice_peer_muted(
+        &self,
+        listener_id: PeerId,
+        target_peer_id: PeerId,
+        muted: bool,
+    ) {
+        if listener_id == target_peer_id {
+            return;
+        }
+        let Some(room) = self.room_for_peer(listener_id) else {
+            return;
+        };
+        if muted {
+            room.voice_mutes.insert((listener_id, target_peer_id), ());
+        } else {
+            room.voice_mutes.remove(&(listener_id, target_peer_id));
+        }
+    }
+
     pub(crate) fn forward_audio(&self, broadcaster_id: PeerId, packet: &Bytes) {
         let Some(room) = self.room_for_peer(broadcaster_id) else {
             return;
@@ -886,41 +934,65 @@ impl SfuState {
                 continue;
             }
             if let Some(viewer) = room.peers.get(&viewer_id) {
-                match viewer.audio_tx.try_send(OutboundMedia::Audio {
-                    packet: packet.clone(),
-                }) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        let mut guard = viewer.last_audio_drop_warn.lock();
-                        if guard.is_none_or(|prev| prev.elapsed() >= AUDIO_DROP_WARN_INTERVAL) {
-                            *guard = Some(Instant::now());
-                            let suppressed =
-                                viewer.suppressed_audio_drops.swap(0, Ordering::AcqRel);
-                            drop(guard);
-                            warn!(
-                                %broadcaster_id,
-                                %viewer_id,
-                                suppressed,
-                                "Dropped outbound audio packet: viewer audio_tx queue full"
-                            );
-                        } else {
-                            viewer
-                                .suppressed_audio_drops
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        let mut guard = viewer.last_audio_drop_warn.lock();
-                        if guard.is_none_or(|prev| prev.elapsed() >= AUDIO_DROP_WARN_INTERVAL) {
-                            *guard = Some(Instant::now());
-                            drop(guard);
-                            warn!(
-                                %broadcaster_id,
-                                %viewer_id,
-                                "Dropped outbound audio packet: viewer audio_tx closed"
-                            );
-                        }
-                    }
+                Self::enqueue_audio_packet(broadcaster_id, viewer.value(), packet);
+            }
+        }
+    }
+
+    pub(crate) fn forward_voice_audio(&self, speaker_id: PeerId, packet: &Bytes) {
+        let Some(room) = self.room_for_peer(speaker_id) else {
+            return;
+        };
+
+        for entry in &room.peers {
+            let listener_id = *entry.key();
+            if listener_id == speaker_id {
+                continue;
+            }
+            let listener = entry.value();
+            if listener.voice_state.read().deafened {
+                continue;
+            }
+            if room.voice_mutes.contains_key(&(listener_id, speaker_id)) {
+                continue;
+            }
+            Self::enqueue_audio_packet(speaker_id, listener, packet);
+        }
+    }
+
+    fn enqueue_audio_packet(sender_id: PeerId, recipient: &ConnectedPeer, packet: &Bytes) {
+        match recipient.audio_tx.try_send(OutboundMedia::Audio {
+            packet: packet.clone(),
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let mut guard = recipient.last_audio_drop_warn.lock();
+                if guard.is_none_or(|prev| prev.elapsed() >= AUDIO_DROP_WARN_INTERVAL) {
+                    *guard = Some(Instant::now());
+                    let suppressed = recipient.suppressed_audio_drops.swap(0, Ordering::AcqRel);
+                    drop(guard);
+                    warn!(
+                        %sender_id,
+                        recipient_id = %recipient.peer_id,
+                        suppressed,
+                        "Dropped outbound audio packet: recipient audio_tx queue full"
+                    );
+                } else {
+                    recipient
+                        .suppressed_audio_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                let mut guard = recipient.last_audio_drop_warn.lock();
+                if guard.is_none_or(|prev| prev.elapsed() >= AUDIO_DROP_WARN_INTERVAL) {
+                    *guard = Some(Instant::now());
+                    drop(guard);
+                    warn!(
+                        %sender_id,
+                        recipient_id = %recipient.peer_id,
+                        "Dropped outbound audio packet: recipient audio_tx closed"
+                    );
                 }
             }
         }

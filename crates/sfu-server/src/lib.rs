@@ -100,11 +100,11 @@ mod tests {
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
     use shared_protocol::{
-        ALPN_SFU_QUIC, AUDIO_FLAG_OPUS, AudioPacketHeader, ClientControl, ControlErrorCode,
-        MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION, PeerId, ServerControl, StreamMetadata,
-        VIDEO_FLAG_H264, VIDEO_FLAG_KEYFRAME, VideoFrameHeader, decode_control_payload,
-        encode_audio_packet, encode_control_frame, encode_video_packet,
-        format_cert_sha256_fingerprint, normalize_fingerprint,
+        ALPN_SFU_QUIC, AUDIO_FLAG_MONO, AUDIO_FLAG_OPUS, AUDIO_FLAG_VOICE, AudioPacketHeader,
+        ClientControl, ControlErrorCode, MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION, PeerId,
+        ServerControl, StreamMetadata, VIDEO_FLAG_H264, VIDEO_FLAG_KEYFRAME, VideoFrameHeader,
+        VoicePeerState, decode_control_payload, encode_audio_packet, encode_control_frame,
+        encode_video_packet, format_cert_sha256_fingerprint, normalize_fingerprint,
     };
 
     use super::*;
@@ -536,6 +536,227 @@ mod tests {
             assert_eq!(state.active_room_count(), 0);
             assert_eq!(state.active_peer_count(), 0);
 
+            handle.abort();
+        }
+    }
+
+    mod voice_forwarding {
+        use super::*;
+
+        #[tokio::test]
+        async fn forwards_voice_to_room_without_stream_subscription_and_skips_sender() {
+            let (addr, fp, _state, handle) = spawn_test_server(None).await;
+            let mut alice = connect_authenticated_client(addr, &fp, "Alice", None).await;
+            alice
+                .send(&ClientControl::CreateRoom { password: None })
+                .await;
+            let room_id = match alice.recv().await {
+                ServerControl::RoomJoined { room_id, .. } => room_id,
+                other => panic!("Expected RoomJoined for Alice, got {other:?}"),
+            };
+
+            let mut bob = connect_authenticated_client(addr, &fp, "Bob", None).await;
+            bob.send(&ClientControl::JoinRoom {
+                room_id,
+                password: None,
+            })
+            .await;
+            assert!(matches!(bob.recv().await, ServerControl::RoomJoined { .. }));
+            assert!(matches!(
+                alice.recv().await,
+                ServerControl::PeerJoined { .. }
+            ));
+
+            // No broadcast and no stream subscription — voice must still reach Bob, never Alice.
+            let voice_pkt = encode_audio_packet(
+                &AudioPacketHeader {
+                    sender_id: alice.peer_id,
+                    audio_seq: 1,
+                    timestamp_ms: 20,
+                    flags: AUDIO_FLAG_OPUS | AUDIO_FLAG_VOICE | AUDIO_FLAG_MONO,
+                },
+                b"hello-voice",
+            )
+            .unwrap();
+            let _ = alice.conn.send_datagram(voice_pkt);
+
+            let got = tokio::time::timeout(Duration::from_secs(3), bob.conn.read_datagram())
+                .await
+                .expect("Bob must receive Alice's voice datagram")
+                .unwrap();
+            let (hdr, payload) = AudioPacketHeader::decode(&got).unwrap();
+            assert_eq!(hdr.sender_id, alice.peer_id);
+            assert!(hdr.is_voice());
+            assert!(hdr.is_mono());
+            assert_eq!(payload, b"hello-voice");
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), alice.conn.read_datagram())
+                    .await
+                    .is_err(),
+                "sender must never receive their own voice audio back"
+            );
+
+            alice.close();
+            bob.close();
+            handle.abort();
+        }
+
+        #[tokio::test]
+        async fn skips_voice_forwarding_for_locally_muted_and_deafened_peers() {
+            let (addr, fp, _state, handle) = spawn_test_server(None).await;
+            let mut alice = connect_authenticated_client(addr, &fp, "Alice", None).await;
+            alice
+                .send(&ClientControl::CreateRoom { password: None })
+                .await;
+            let room_id = match alice.recv().await {
+                ServerControl::RoomJoined { room_id, .. } => room_id,
+                other => panic!("Expected RoomJoined for Alice, got {other:?}"),
+            };
+
+            let mut bob = connect_authenticated_client(addr, &fp, "Bob", None).await;
+            bob.send(&ClientControl::JoinRoom {
+                room_id: room_id.clone(),
+                password: None,
+            })
+            .await;
+            assert!(matches!(bob.recv().await, ServerControl::RoomJoined { .. }));
+            let _ = alice.recv().await;
+
+            let mut carol = connect_authenticated_client(addr, &fp, "Carol", None).await;
+            carol
+                .send(&ClientControl::JoinRoom {
+                    room_id,
+                    password: None,
+                })
+                .await;
+            assert!(matches!(
+                carol.recv().await,
+                ServerControl::RoomJoined { .. }
+            ));
+            let _ = alice.recv().await;
+            let _ = bob.recv().await;
+
+            // Bob locally mutes Alice; Carol deafens herself.
+            bob.send(&ClientControl::SetVoicePeerMuted {
+                target_peer_id: alice.peer_id,
+                muted: true,
+            })
+            .await;
+            carol
+                .send(&ClientControl::SetVoiceState {
+                    muted: false,
+                    deafened: true,
+                })
+                .await;
+
+            // Wait for Carol's voice state update to reach Alice so server has processed both controls.
+            let _ = alice.recv().await;
+            let _ = bob.recv().await;
+
+            let voice_pkt = encode_audio_packet(
+                &AudioPacketHeader {
+                    sender_id: alice.peer_id,
+                    audio_seq: 1,
+                    timestamp_ms: 20,
+                    flags: AUDIO_FLAG_OPUS | AUDIO_FLAG_VOICE | AUDIO_FLAG_MONO,
+                },
+                b"muted-check",
+            )
+            .unwrap();
+            let _ = alice.conn.send_datagram(voice_pkt);
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), bob.conn.read_datagram())
+                    .await
+                    .is_err(),
+                "Bob locally muted Alice and must not receive Alice's voice packets"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), carol.conn.read_datagram())
+                    .await
+                    .is_err(),
+                "deafened Carol must not receive voice packets"
+            );
+
+            // Bob unmutes Alice -> next voice packet must arrive.
+            bob.send(&ClientControl::SetVoicePeerMuted {
+                target_peer_id: alice.peer_id,
+                muted: false,
+            })
+            .await;
+            bob.send(&ClientControl::Ping { client_time_ms: 1 }).await;
+            assert!(matches!(bob.recv().await, ServerControl::Pong { .. }));
+
+            let voice_pkt2 = encode_audio_packet(
+                &AudioPacketHeader {
+                    sender_id: alice.peer_id,
+                    audio_seq: 2,
+                    timestamp_ms: 40,
+                    flags: AUDIO_FLAG_OPUS | AUDIO_FLAG_VOICE | AUDIO_FLAG_MONO,
+                },
+                b"unmuted-now",
+            )
+            .unwrap();
+            let _ = alice.conn.send_datagram(voice_pkt2);
+
+            let got = tokio::time::timeout(Duration::from_secs(3), bob.conn.read_datagram())
+                .await
+                .expect("Bob must receive Alice's voice after unmuting")
+                .unwrap();
+            let (_, payload) = AudioPacketHeader::decode(&got).unwrap();
+            assert_eq!(payload, b"unmuted-now");
+
+            alice.close();
+            bob.close();
+            carol.close();
+            handle.abort();
+        }
+
+        #[tokio::test]
+        async fn broadcasts_peer_voice_state_updates_and_enforces_deafen_implies_mute() {
+            let (addr, fp, _state, handle) = spawn_test_server(None).await;
+            let mut alice = connect_authenticated_client(addr, &fp, "Alice", None).await;
+            alice
+                .send(&ClientControl::CreateRoom { password: None })
+                .await;
+            let room_id = match alice.recv().await {
+                ServerControl::RoomJoined { room_id, .. } => room_id,
+                other => panic!("Expected RoomJoined for Alice, got {other:?}"),
+            };
+
+            let mut bob = connect_authenticated_client(addr, &fp, "Bob", None).await;
+            bob.send(&ClientControl::JoinRoom {
+                room_id,
+                password: None,
+            })
+            .await;
+            assert!(matches!(bob.recv().await, ServerControl::RoomJoined { .. }));
+            let _ = alice.recv().await;
+
+            // Even if client passes muted=false with deafened=true, SFU must enforce muted=true.
+            alice
+                .send(&ClientControl::SetVoiceState {
+                    muted: false,
+                    deafened: true,
+                })
+                .await;
+
+            let update = bob.recv().await;
+            assert_eq!(
+                update,
+                ServerControl::PeerVoiceStateUpdated {
+                    peer_id: alice.peer_id,
+                    voice: VoicePeerState {
+                        muted: true,
+                        deafened: true,
+                    },
+                },
+                "SFU must broadcast voice state update with deafened implying muted=true"
+            );
+
+            alice.close();
+            bob.close();
             handle.abort();
         }
     }

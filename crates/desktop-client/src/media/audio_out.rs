@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +16,9 @@ use shared_protocol::PeerId;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::media::traits::{MediaError, RawAudioFrame};
+use crate::media::traits::{
+    AudioDeviceInfo, MediaError, RawAudioFrame, filter_fallback_cpal_devices,
+};
 
 const FRAME_SAMPLES: usize = RawAudioFrame::TOTAL_SAMPLES_20MS;
 const JITTER_TARGET_SAMPLES: usize = FRAME_SAMPLES * 2; // 40ms
@@ -27,6 +29,17 @@ const MAX_REORDER_WINDOW: u32 = 32; // 640ms at 20ms/packet
 const DECODE_WARN_INTERVAL: Duration = Duration::from_secs(5);
 const OPEN_WARN_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVE_PACKET_WINDOW: Duration = Duration::from_secs(1);
+const VOICE_SPEAKING_RMS_THRESHOLD: f32 = 0.008;
+const VOICE_SPEAKING_HANGOVER: Duration = Duration::from_millis(280);
+
+/// Distinguishes screen-share stream audio from room-wide microphone voice chat tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioTrackKind {
+    /// Audio accompanying a participant's screen broadcast.
+    Stream,
+    /// Room-wide microphone voice chat from a participant.
+    Voice,
+}
 
 /// Opus audio encoder configured for 48kHz, Stereo, 20ms low-delay frames.
 pub struct OpusAudioEncoder {
@@ -146,6 +159,7 @@ struct PeerAudioTrack {
     muted: bool,
     plc_generated: u64,
     decoded_packets: u64,
+    last_voice_activity: Option<Instant>,
     last_decode_warn: Option<Instant>,
     suppressed_decode_errors: u64,
 }
@@ -161,12 +175,13 @@ impl PeerAudioTrack {
             muted,
             plc_generated: 0,
             decoded_packets: 0,
+            last_voice_activity: None,
             last_decode_warn: None,
             suppressed_decode_errors: 0,
         })
     }
 
-    fn push_packet(&mut self, peer_id: PeerId, seq: u32, payload: &[u8]) {
+    fn push_packet(&mut self, peer_id: PeerId, kind: AudioTrackKind, seq: u32, payload: &[u8]) {
         if let Some(prev) = self.last_seq {
             if seq == prev || prev.wrapping_sub(seq) < MAX_REORDER_WINDOW {
                 // Late duplicate or reordered old packet within 640ms reorder window
@@ -184,6 +199,7 @@ impl PeerAudioTrack {
                 // Large discontinuity or broadcaster stream restart: reset pre-buffer cleanly
                 debug!(
                     %peer_id,
+                    ?kind,
                     prev,
                     seq,
                     missed,
@@ -197,6 +213,13 @@ impl PeerAudioTrack {
 
         match self.decoder.decode_packet(payload) {
             Ok(pcm) => {
+                if kind == AudioTrackKind::Voice && !pcm.is_empty() {
+                    let sum_sq: f32 = pcm.iter().map(|&s| s * s).sum();
+                    let rms = (sum_sq / (pcm.len() as f32)).sqrt();
+                    if rms >= VOICE_SPEAKING_RMS_THRESHOLD {
+                        self.last_voice_activity = Some(Instant::now());
+                    }
+                }
                 self.buffer.extend(pcm);
                 self.decoded_packets = self.decoded_packets.wrapping_add(1);
             }
@@ -210,6 +233,7 @@ impl PeerAudioTrack {
                     self.last_decode_warn = Some(Instant::now());
                     warn!(
                         %peer_id,
+                        ?kind,
                         seq,
                         suppressed,
                         "Opus decode_packet failed: {err}"
@@ -236,15 +260,18 @@ impl PeerAudioTrack {
 
 #[derive(Default)]
 struct MixerState {
-    tracks: HashMap<PeerId, PeerAudioTrack>,
-    saved_prefs: HashMap<PeerId, (f32, bool)>,
+    tracks: HashMap<(PeerId, AudioTrackKind), PeerAudioTrack>,
+    saved_prefs: HashMap<(PeerId, AudioTrackKind), (f32, bool)>,
 }
 
-/// Multi-peer audio jitter-buffer mixer and `cpal` output engine.
+/// Multi-peer dual-channel (`Stream` + `Voice`) jitter-buffer mixer and `cpal` output engine.
 #[derive(Clone)]
 pub struct PeerAudioMixer {
     state: Arc<Mutex<MixerState>>,
     started: Arc<AtomicBool>,
+    deafened: Arc<AtomicBool>,
+    preferred_output_device: Arc<Mutex<Option<String>>>,
+    output_device_generation: Arc<AtomicU64>,
     created_at: Instant,
     last_packet_elapsed_ms: Arc<AtomicU64>,
     cancel: CancellationToken,
@@ -257,36 +284,111 @@ impl PeerAudioMixer {
         Self {
             state: Arc::new(Mutex::new(MixerState::default())),
             started: Arc::new(AtomicBool::new(false)),
+            deafened: Arc::new(AtomicBool::new(false)),
+            preferred_output_device: Arc::new(Mutex::new(None)),
+            output_device_generation: Arc::new(AtomicU64::new(0)),
             created_at: Instant::now(),
             last_packet_elapsed_ms: Arc::new(AtomicU64::new(0)),
             cancel,
         }
     }
 
-    /// Sets per-peer output gain (`0.0..=2.0`) and persists it for future tracks of `peer_id`.
+    /// Lists available human-readable audio playback devices (`PipeWire` sinks on Linux with
+    /// filtered ALSA fallback; WASAPI endpoints on Windows).
+    #[must_use]
+    pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
+        #[cfg(target_os = "linux")]
+        if let Ok(pw_devices) = crate::media::audio_lin::list_pipewire_audio_devices(false)
+            && !pw_devices.is_empty()
+        {
+            return pw_devices;
+        }
+
+        let host = cpal::default_host();
+        let Ok(devices) = host.output_devices() else {
+            return Vec::new();
+        };
+        let raw_names: Vec<String> = devices.filter_map(|dev| dev.name().ok()).collect();
+        filter_fallback_cpal_devices(raw_names, cfg!(target_os = "linux"))
+    }
+
+    /// Selects a preferred output device by name (`None` follows the OS default output device)
+    /// and signals the output supervisor to hot-swap immediately if changed.
+    pub fn set_output_device(&self, device_name: Option<String>) {
+        let normalized = device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut guard = self.preferred_output_device.lock();
+        if *guard != normalized {
+            *guard = normalized;
+            self.output_device_generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Returns the currently preferred output device name, or `None` for OS default.
+    #[must_use]
+    pub fn preferred_output_device(&self) -> Option<String> {
+        self.preferred_output_device.lock().clone()
+    }
+
+    fn output_device_generation(&self) -> u64 {
+        self.output_device_generation.load(Ordering::Acquire)
+    }
+
+    /// Globally silences all playback while continuing to drain active jitter buffers cleanly.
+    pub fn set_deafened(&self, deafened: bool) {
+        self.deafened.store(deafened, Ordering::Release);
+    }
+
+    /// Returns `true` when global deafen is currently active.
+    #[must_use]
+    pub fn is_deafened(&self) -> bool {
+        self.deafened.load(Ordering::Acquire)
+    }
+
+    /// Sets per-peer stream-audio output gain (`0.0..=2.0`).
     pub fn set_peer_volume(&self, peer_id: PeerId, volume: f32) {
+        self.set_peer_track_volume(peer_id, AudioTrackKind::Stream, volume);
+    }
+
+    /// Mutes or unmutes `peer_id`'s stream audio track.
+    pub fn set_peer_muted(&self, peer_id: PeerId, muted: bool) {
+        self.set_peer_track_muted(peer_id, AudioTrackKind::Stream, muted);
+    }
+
+    /// Sets per-peer output gain (`0.0..=2.0`) for the given [`AudioTrackKind`].
+    pub fn set_peer_track_volume(&self, peer_id: PeerId, kind: AudioTrackKind, volume: f32) {
         let clamped = volume.clamp(0.0, 2.0);
+        let key = (peer_id, kind);
         let mut st = self.state.lock();
-        let prev_muted = st.saved_prefs.get(&peer_id).is_some_and(|p| p.1);
-        st.saved_prefs.insert(peer_id, (clamped, prev_muted));
-        if let Some(track) = st.tracks.get_mut(&peer_id) {
+        let prev_muted = st.saved_prefs.get(&key).is_some_and(|p| p.1);
+        st.saved_prefs.insert(key, (clamped, prev_muted));
+        if let Some(track) = st.tracks.get_mut(&key) {
             track.volume = clamped;
         }
     }
 
-    /// Mutes or unmutes `peer_id` without disrupting jitter-buffer draining.
-    pub fn set_peer_muted(&self, peer_id: PeerId, muted: bool) {
+    /// Mutes or unmutes `peer_id`'s track for `kind` without disrupting jitter-buffer draining.
+    pub fn set_peer_track_muted(&self, peer_id: PeerId, kind: AudioTrackKind, muted: bool) {
+        let key = (peer_id, kind);
         let mut st = self.state.lock();
-        let prev_vol = st.saved_prefs.get(&peer_id).map_or(1.0, |p| p.0);
-        st.saved_prefs.insert(peer_id, (prev_vol, muted));
-        if let Some(track) = st.tracks.get_mut(&peer_id) {
+        let prev_vol = st.saved_prefs.get(&key).map_or(1.0, |p| p.0);
+        st.saved_prefs.insert(key, (prev_vol, muted));
+        if let Some(track) = st.tracks.get_mut(&key) {
             track.muted = muted;
         }
     }
 
-    /// Removes a peer's jitter buffer and decoder state from the mixer.
+    /// Removes only the specified [`AudioTrackKind`] jitter buffer for `peer_id`.
+    pub fn remove_peer_track(&self, peer_id: PeerId, kind: AudioTrackKind) {
+        self.state.lock().tracks.remove(&(peer_id, kind));
+    }
+
+    /// Removes both stream and voice jitter buffers for `peer_id`.
     pub fn remove_peer(&self, peer_id: PeerId) {
-        self.state.lock().tracks.remove(&peer_id);
+        let mut st = self.state.lock();
+        st.tracks.remove(&(peer_id, AudioTrackKind::Stream));
+        st.tracks.remove(&(peer_id, AudioTrackKind::Voice));
     }
 
     /// Clears all active peer audio tracks from the mixer.
@@ -294,8 +396,20 @@ impl PeerAudioMixer {
         self.state.lock().tracks.clear();
     }
 
-    /// Pushes an incoming encoded Opus packet into `peer_id`'s adaptive jitter buffer.
+    /// Pushes an incoming screen-share Opus packet into `peer_id`'s [`AudioTrackKind::Stream`]
+    /// jitter buffer.
     pub fn push_opus_packet(&self, peer_id: PeerId, seq: u32, payload: &[u8]) {
+        self.push_opus_packet_for(peer_id, AudioTrackKind::Stream, seq, payload);
+    }
+
+    /// Pushes an incoming encoded Opus packet into `peer_id`'s jitter buffer for `kind`.
+    pub fn push_opus_packet_for(
+        &self,
+        peer_id: PeerId,
+        kind: AudioTrackKind,
+        seq: u32,
+        payload: &[u8],
+    ) {
         if self.cancel.is_cancelled() || payload.is_empty() {
             return;
         }
@@ -304,32 +418,55 @@ impl PeerAudioMixer {
             .store(elapsed_ms, Ordering::Release);
         self.ensure_started();
 
+        let key = (peer_id, kind);
         let mut st = self.state.lock();
-        if !st.tracks.contains_key(&peer_id) {
-            let (vol, muted) = st
-                .saved_prefs
-                .get(&peer_id)
-                .copied()
-                .unwrap_or((1.0, false));
+        if !st.tracks.contains_key(&key) {
+            let (vol, muted) = st.saved_prefs.get(&key).copied().unwrap_or((1.0, false));
             match PeerAudioTrack::new(vol, muted) {
                 Ok(track) => {
-                    info!(%peer_id, "Created audio track for peer");
-                    st.tracks.insert(peer_id, track);
+                    info!(%peer_id, ?kind, "Created audio track for peer");
+                    st.tracks.insert(key, track);
                 }
                 Err(err) => {
-                    warn!(%peer_id, "Failed initializing Opus decoder track: {err}");
+                    warn!(%peer_id, ?kind, "Failed initializing Opus decoder track: {err}");
                     return;
                 }
             }
         }
-        if let Some(track) = st.tracks.get_mut(&peer_id) {
-            track.push_packet(peer_id, seq, payload);
+        if let Some(track) = st.tracks.get_mut(&key) {
+            track.push_packet(peer_id, kind, seq, payload);
         }
+    }
+
+    /// Returns the set of remote peers whose [`AudioTrackKind::Voice`] track had active speech
+    /// within the hangover window (excluding locally muted peers or when deafened).
+    #[must_use]
+    pub fn speaking_peers(&self) -> HashSet<PeerId> {
+        if self.is_deafened() {
+            return HashSet::new();
+        }
+        let st = self.state.lock();
+        st.tracks
+            .iter()
+            .filter_map(|(&(peer_id, kind), track)| {
+                if kind == AudioTrackKind::Voice
+                    && !track.muted
+                    && track
+                        .last_voice_activity
+                        .is_some_and(|ts| ts.elapsed() < VOICE_SPEAKING_HANGOVER)
+                {
+                    Some(peer_id)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Mixes up to `out_stereo.len()` interleaved stereo `f32` samples across all primed peers.
     pub fn mix_stereo_into(&self, out_stereo: &mut [f32]) {
         out_stereo.fill(0.0);
+        let deafened = self.deafened.load(Ordering::Acquire);
         let mut st = self.state.lock();
         for track in st.tracks.values_mut() {
             if !track.primed {
@@ -340,7 +477,11 @@ impl PeerAudioMixer {
                 continue;
             }
 
-            let gain = if track.muted { 0.0 } else { track.volume };
+            let gain = if deafened || track.muted {
+                0.0
+            } else {
+                track.volume
+            };
             let available = track.buffer.len().min(out_stereo.len()) & !1;
             for (dst, sample) in out_stereo[..available]
                 .iter_mut()
@@ -365,13 +506,24 @@ impl PeerAudioMixer {
         }
     }
 
-    /// Returns `(buffered_samples, primed, plc_generated, decoded_packets)` for `peer_id`.
+    /// Returns `(buffered_samples, primed, plc_generated, decoded_packets)` for `peer_id`'s
+    /// [`AudioTrackKind::Stream`] track.
     #[must_use]
     pub fn peer_audio_stats(&self, peer_id: PeerId) -> Option<(usize, bool, u64, u64)> {
+        self.peer_track_audio_stats(peer_id, AudioTrackKind::Stream)
+    }
+
+    /// Returns `(buffered_samples, primed, plc_generated, decoded_packets)` for `(peer_id, kind)`.
+    #[must_use]
+    pub fn peer_track_audio_stats(
+        &self,
+        peer_id: PeerId,
+        kind: AudioTrackKind,
+    ) -> Option<(usize, bool, u64, u64)> {
         self.state
             .lock()
             .tracks
-            .get(&peer_id)
+            .get(&(peer_id, kind))
             .map(|t| (t.buffer.len(), t.primed, t.plc_generated, t.decoded_packets))
     }
 
@@ -382,20 +534,23 @@ impl PeerAudioMixer {
         Self {
             state: Arc::new(Mutex::new(MixerState::default())),
             started: Arc::new(AtomicBool::new(true)),
+            deafened: Arc::new(AtomicBool::new(false)),
+            preferred_output_device: Arc::new(Mutex::new(None)),
+            output_device_generation: Arc::new(AtomicU64::new(0)),
             created_at: Instant::now(),
             last_packet_elapsed_ms: Arc::new(AtomicU64::new(0)),
             cancel,
         }
     }
 
-    /// Returns diagnostic buffered sample count and PLC frame count for `peer_id`.
+    /// Returns diagnostic buffered sample count and PLC frame count for `peer_id`'s stream track.
     #[cfg(test)]
     #[must_use]
     pub fn track_diagnostics(&self, peer_id: PeerId) -> Option<(usize, bool, u64)> {
         self.state
             .lock()
             .tracks
-            .get(&peer_id)
+            .get(&(peer_id, AudioTrackKind::Stream))
             .map(|t| (t.buffer.len(), t.primed, t.plc_generated))
     }
 
@@ -416,7 +571,7 @@ impl PeerAudioMixer {
         st.tracks.values().any(|t| !t.buffer.is_empty())
     }
 
-    fn has_any_tracks(&self) -> bool {
+    pub(crate) fn has_any_tracks(&self) -> bool {
         !self.state.lock().tracks.is_empty()
     }
 
@@ -428,29 +583,35 @@ impl PeerAudioMixer {
         let cancel = self.cancel.clone();
         let started = Arc::clone(&self.started);
         let spawn_res = std::thread::Builder::new()
-            .name("cpal-audio-mixer".to_string())
+            .name("audio-output-mixer".to_string())
             .spawn(move || {
                 let _reset_guard = ResetFlagOnDrop(started);
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut backend = CpalOutputBackend::new();
-                    run_output_supervisor(
-                        &mut backend,
-                        &mixer,
-                        &cancel,
-                        SupervisorTimings::PRODUCTION,
-                    );
+                    #[cfg(target_os = "linux")]
+                    run_linux_output_supervisor(&mixer, &cancel);
+
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let mut backend = CpalOutputBackend::new();
+                        run_output_supervisor(
+                            &mut backend,
+                            &mixer,
+                            &cancel,
+                            SupervisorTimings::PRODUCTION,
+                        );
+                    }
                 })) {
                     let msg = payload
                         .downcast_ref::<&str>()
                         .copied()
                         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("unknown panic payload");
-                    error!("cpal audio mixer thread panicked: {msg}");
+                    error!("audio output mixer thread panicked: {msg}");
                 }
             });
         if let Err(err) = spawn_res {
             self.started.store(false, Ordering::Release);
-            warn!("Failed to spawn cpal audio mixer thread: {err}");
+            warn!("Failed to spawn audio output mixer thread: {err}");
         }
     }
 }
@@ -496,10 +657,11 @@ struct OpenedOutputStream<S> {
 trait AudioOutputBackend {
     type Stream;
 
-    fn default_device_name(&self) -> Option<String>;
+    fn target_device_name(&self, preferred: Option<&str>) -> Option<String>;
     fn open_stream(
         &mut self,
         mixer: PeerAudioMixer,
+        preferred: Option<&str>,
     ) -> Result<OpenedOutputStream<Self::Stream>, MediaError>;
 }
 
@@ -611,6 +773,17 @@ impl CpalOutputBackend {
             host: cpal::default_host(),
         }
     }
+
+    fn resolve_output_device(&self, preferred: Option<&str>) -> Option<cpal::Device> {
+        if let Some(target_name) = preferred
+            && let Ok(mut devices) = self.host.output_devices()
+            && let Some(found) =
+                devices.find(|d| d.name().is_ok_and(|n| n.trim() == target_name.trim()))
+        {
+            return Some(found);
+        }
+        self.host.default_output_device()
+    }
 }
 
 fn build_typed_output_stream<T>(
@@ -668,16 +841,17 @@ fn build_direct_f32_stereo_stream(
 impl AudioOutputBackend for CpalOutputBackend {
     type Stream = cpal::Stream;
 
-    fn default_device_name(&self) -> Option<String> {
-        self.host.default_output_device()?.name().ok()
+    fn target_device_name(&self, preferred: Option<&str>) -> Option<String> {
+        self.resolve_output_device(preferred)?.name().ok()
     }
 
     fn open_stream(
         &mut self,
         mixer: PeerAudioMixer,
+        preferred: Option<&str>,
     ) -> Result<OpenedOutputStream<Self::Stream>, MediaError> {
-        let device = self.host.default_output_device().ok_or_else(|| {
-            MediaError::AudioPlayback("No default audio output device available".to_string())
+        let device = self.resolve_output_device(preferred).ok_or_else(|| {
+            MediaError::AudioPlayback("No audio output device available".to_string())
         })?;
         let device_name = device.name().ok();
 
@@ -797,6 +971,55 @@ fn sleep_until_or_cancel(duration: Duration, poll: Duration, cancel: &Cancellati
     true
 }
 
+#[cfg(target_os = "linux")]
+fn run_linux_output_supervisor(mixer: &PeerAudioMixer, cancel: &CancellationToken) {
+    let mut consecutive_pw_errors = 0u32;
+    while !cancel.is_cancelled() {
+        if !mixer.has_any_tracks() {
+            std::thread::sleep(SupervisorTimings::PRODUCTION.poll_interval);
+            continue;
+        }
+
+        let active_gen = mixer.output_device_generation();
+        let preferred = mixer.preferred_output_device();
+        match crate::media::audio_lin::run_pipewire_playback_stream(
+            preferred.as_deref(),
+            mixer,
+            &mixer.output_device_generation,
+            active_gen,
+            cancel,
+        ) {
+            Ok(()) => {
+                consecutive_pw_errors = 0;
+            }
+            Err(err) => {
+                consecutive_pw_errors = consecutive_pw_errors.saturating_add(1);
+                if consecutive_pw_errors >= 2 {
+                    warn!(
+                        "PipeWire playback unavailable ({err}); falling back to cpal/ALSA output"
+                    );
+                    let mut backend = CpalOutputBackend::new();
+                    run_output_supervisor(
+                        &mut backend,
+                        mixer,
+                        cancel,
+                        SupervisorTimings::PRODUCTION,
+                    );
+                    return;
+                }
+                debug!("PipeWire playback open attempt failed (retrying): {err}");
+                if sleep_until_or_cancel(
+                    Duration::from_millis(250),
+                    SupervisorTimings::PRODUCTION.poll_interval,
+                    cancel,
+                ) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn run_output_supervisor<B: AudioOutputBackend>(
     backend: &mut B,
     mixer: &PeerAudioMixer,
@@ -812,7 +1035,10 @@ fn run_output_supervisor<B: AudioOutputBackend>(
             continue;
         }
 
-        let opened = match backend.open_stream(mixer.clone()) {
+        let active_device_gen = mixer.output_device_generation();
+        let preferred_device = mixer.preferred_output_device();
+
+        let opened = match backend.open_stream(mixer.clone(), preferred_device.as_deref()) {
             Ok(stream) => {
                 retry_backoff = timings.initial_retry_backoff;
                 last_open_warn = None;
@@ -842,6 +1068,11 @@ fn run_output_supervisor<B: AudioOutputBackend>(
         while !cancel.is_cancelled() {
             std::thread::sleep(timings.poll_interval);
             if cancel.is_cancelled() {
+                break;
+            }
+
+            if mixer.output_device_generation() != active_device_gen {
+                info!("Preferred audio output device updated; rebuilding output stream");
                 break;
             }
 
@@ -879,14 +1110,15 @@ fn run_output_supervisor<B: AudioOutputBackend>(
 
             if last_device_check.elapsed() >= timings.device_check_interval {
                 last_device_check = Instant::now();
-                if let (Some(active), Some(current)) =
-                    (opened.device_name.as_deref(), backend.default_device_name())
-                    && active != current
+                if let (Some(active), Some(current)) = (
+                    opened.device_name.as_deref(),
+                    backend.target_device_name(preferred_device.as_deref()),
+                ) && active != current
                 {
                     info!(
                         previous_device = active,
                         new_device = %current,
-                        "Default audio output device changed; rebuilding output stream"
+                        "Active audio output device changed; rebuilding output stream"
                     );
                     break;
                 }
@@ -979,14 +1211,14 @@ mod tests {
             // Simulate ~10 seconds of streaming (seq 1..=500), then sudden restart at seq 1
             for seq in 1..=500 {
                 let pkt = encode_test_packet(&mut enc, &mut phase);
-                track.push_packet(peer, seq, &pkt);
+                track.push_packet(peer, AudioTrackKind::Stream, seq, &pkt);
             }
             let decoded_before = track.decoded_packets;
 
             let pkt_r1 = encode_test_packet(&mut enc, &mut phase);
             let pkt_r2 = encode_test_packet(&mut enc, &mut phase);
-            track.push_packet(peer, 1, &pkt_r1);
-            track.push_packet(peer, 2, &pkt_r2);
+            track.push_packet(peer, AudioTrackKind::Stream, 1, &pkt_r1);
+            track.push_packet(peer, AudioTrackKind::Stream, 2, &pkt_r2);
 
             assert_eq!(
                 track.decoded_packets,
@@ -1010,9 +1242,9 @@ mod tests {
             let pkt_zero = encode_test_packet(&mut enc, &mut phase);
             let pkt_one = encode_test_packet(&mut enc, &mut phase);
 
-            track.push_packet(peer, u32::MAX, &pkt_max);
-            track.push_packet(peer, 0, &pkt_zero);
-            track.push_packet(peer, 1, &pkt_one);
+            track.push_packet(peer, AudioTrackKind::Stream, u32::MAX, &pkt_max);
+            track.push_packet(peer, AudioTrackKind::Stream, 0, &pkt_zero);
+            track.push_packet(peer, AudioTrackKind::Stream, 1, &pkt_one);
 
             assert_eq!(
                 track.decoded_packets, 3,
@@ -1151,13 +1383,16 @@ mod tests {
         impl AudioOutputBackend for FakeBackend {
             type Stream = FakeStream;
 
-            fn default_device_name(&self) -> Option<String> {
-                self.shared.default_device.lock().clone()
+            fn target_device_name(&self, preferred: Option<&str>) -> Option<String> {
+                preferred
+                    .map(str::to_string)
+                    .or_else(|| self.shared.default_device.lock().clone())
             }
 
             fn open_stream(
                 &mut self,
                 _mixer: PeerAudioMixer,
+                preferred: Option<&str>,
             ) -> Result<OpenedOutputStream<Self::Stream>, MediaError> {
                 let attempt = self.shared.open_count.fetch_add(1, Ordering::AcqRel);
                 if attempt < self.shared.fail_first_opens.load(Ordering::Acquire) {
@@ -1173,7 +1408,7 @@ mod tests {
                     _stream: FakeStream {
                         drops: Arc::clone(&self.shared.drop_count),
                     },
-                    device_name: self.shared.default_device.lock().clone(),
+                    device_name: self.target_device_name(preferred),
                     errored,
                     callback_ticks,
                 })
@@ -1386,6 +1621,154 @@ mod tests {
             assert!(
                 reopened,
                 "stream must reopen automatically when a new audio track arrives"
+            );
+        }
+
+        #[test]
+        fn rebuilds_output_stream_immediately_when_preferred_device_changes() {
+            let cancel = CancellationToken::new();
+            let mixer = test_mixer_without_hardware(cancel.clone());
+            push_two_packets(&mixer, PeerId::new_v4());
+
+            let shared = FakeBackendState::new(0, "Speakers");
+            let mut backend = FakeBackend {
+                shared: Arc::clone(&shared),
+            };
+            let mixer_bg = mixer.clone();
+            let cancel_bg = cancel.clone();
+            let handle = std::thread::spawn(move || {
+                run_output_supervisor(&mut backend, &mixer_bg, &cancel_bg, FAST_TIMINGS);
+            });
+
+            assert!(
+                wait_until(Duration::from_millis(300), || {
+                    shared.open_count.load(Ordering::Acquire) == 1
+                }),
+                "initial stream should open on default Speakers"
+            );
+
+            mixer.set_output_device(Some("USB Studio Headset".to_string()));
+            let swapped = wait_until(Duration::from_millis(250), || {
+                if let Some(ticks) = shared.latest_ticks.lock().as_ref() {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+                shared.open_count.load(Ordering::Acquire) >= 2
+                    && shared.drop_count.load(Ordering::Acquire) >= 1
+            });
+            cancel.cancel();
+            handle.join().expect("supervisor thread join");
+
+            assert!(
+                swapped,
+                "explicit output device change must hot-swap the output stream immediately"
+            );
+        }
+    }
+
+    mod dual_channel_mixer {
+        use super::*;
+
+        #[test]
+        fn mixes_stream_and_voice_independently_per_peer_and_preserves_voice_on_stream_stop() {
+            let cancel = CancellationToken::new();
+            let mixer = test_mixer_without_hardware(cancel);
+            let mut enc = OpusAudioEncoder::new().expect("init encoder");
+            let mut phase = 0.0f32;
+            let peer = PeerId::new_v4();
+
+            for seq in 1..=2 {
+                let pkt_s = encode_test_packet(&mut enc, &mut phase);
+                let pkt_v = encode_test_packet(&mut enc, &mut phase);
+                mixer.push_opus_packet_for(peer, AudioTrackKind::Stream, seq, &pkt_s);
+                mixer.push_opus_packet_for(peer, AudioTrackKind::Voice, seq, &pkt_v);
+            }
+
+            // Mute stream audio only -> voice track must still produce audible output.
+            mixer.set_peer_track_muted(peer, AudioTrackKind::Stream, true);
+            let mut out = vec![0.0f32; FRAME_SAMPLES];
+            mixer.mix_stereo_into(&mut out);
+            assert!(
+                out.iter().any(|&s| s.abs() > 0.01),
+                "muting stream track must not silence the peer's voice track"
+            );
+
+            // Stopping the stream track must keep the peer's voice track alive.
+            mixer.remove_peer_track(peer, AudioTrackKind::Stream);
+            assert!(
+                mixer
+                    .peer_track_audio_stats(peer, AudioTrackKind::Stream)
+                    .is_none(),
+                "stream track should be removed"
+            );
+            assert!(
+                mixer
+                    .peer_track_audio_stats(peer, AudioTrackKind::Voice)
+                    .is_some(),
+                "voice track must survive stream track removal"
+            );
+        }
+
+        #[test]
+        fn silences_output_while_draining_buffers_when_deafened() {
+            let cancel = CancellationToken::new();
+            let mixer = test_mixer_without_hardware(cancel);
+            let mut enc = OpusAudioEncoder::new().expect("init encoder");
+            let mut phase = 0.0f32;
+            let peer = PeerId::new_v4();
+
+            for seq in 1..=2 {
+                let pkt = encode_test_packet(&mut enc, &mut phase);
+                mixer.push_opus_packet_for(peer, AudioTrackKind::Voice, seq, &pkt);
+            }
+
+            let buffered_before = mixer
+                .peer_track_audio_stats(peer, AudioTrackKind::Voice)
+                .expect("voice track exists")
+                .0;
+            mixer.set_deafened(true);
+
+            let mut out = vec![0.0f32; FRAME_SAMPLES];
+            mixer.mix_stereo_into(&mut out);
+            assert!(
+                out.iter().all(|&s| s == 0.0),
+                "deafened mixer must output complete silence"
+            );
+            let buffered_after = mixer
+                .peer_track_audio_stats(peer, AudioTrackKind::Voice)
+                .expect("voice track exists")
+                .0;
+            assert!(
+                buffered_after < buffered_before,
+                "deafened mixer must continue draining jitter buffers so undeafen has no stale audio"
+            );
+        }
+
+        #[test]
+        fn detects_remote_speaking_activity_with_hangover() {
+            let cancel = CancellationToken::new();
+            let mixer = test_mixer_without_hardware(cancel);
+            let mut enc = OpusAudioEncoder::new().expect("init encoder");
+            let mut phase = 0.0f32;
+            let peer = PeerId::new_v4();
+
+            let loud_pkt = encode_test_packet(&mut enc, &mut phase);
+            mixer.push_opus_packet_for(peer, AudioTrackKind::Voice, 1, &loud_pkt);
+            assert!(
+                mixer.speaking_peers().contains(&peer),
+                "audible voice packet must mark peer as speaking"
+            );
+
+            mixer.set_peer_track_muted(peer, AudioTrackKind::Voice, true);
+            assert!(
+                !mixer.speaking_peers().contains(&peer),
+                "locally muted peer must not appear as actively speaking"
+            );
+
+            mixer.set_peer_track_muted(peer, AudioTrackKind::Voice, false);
+            mixer.set_deafened(true);
+            assert!(
+                mixer.speaking_peers().is_empty(),
+                "deafened listener must not report active remote speakers"
             );
         }
     }

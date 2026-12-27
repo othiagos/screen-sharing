@@ -829,11 +829,13 @@ pub fn open_picker_dialog(
                             .ghost()
                             .label(t!("picker.cancel").into_owned())
                             .on_click(move |_, window, cx| {
-                                m_cancel.update(cx, |m, cx| {
+                                m_cancel.update(cx, |m, _| {
                                     m.drop_all_images(window);
-                                    cx.emit(PickerModalEvent::Cancelled);
                                 });
                                 window.close_dialog(cx);
+                                m_cancel.update(cx, |_, cx| {
+                                    cx.emit(PickerModalEvent::Cancelled);
+                                });
                             }),
                     )
                     .child(
@@ -846,14 +848,16 @@ pub fn open_picker_dialog(
                                     (st.build_stream_config(cx), st.selected_target_label())
                                 };
                                 if let Some(stream_cfg) = cfg_opt {
-                                    m_start.update(cx, |m, cx| {
+                                    m_start.update(cx, |m, _| {
                                         m.drop_all_images(window);
+                                    });
+                                    window.close_dialog(cx);
+                                    m_start.update(cx, |_, cx| {
                                         cx.emit(PickerModalEvent::Start {
                                             config: stream_cfg,
                                             label,
                                         });
                                     });
-                                    window.close_dialog(cx);
                                 } else {
                                     m_start.update(cx, |m, cx| {
                                         m.preview_note =

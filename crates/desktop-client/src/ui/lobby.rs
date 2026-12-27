@@ -304,7 +304,19 @@ pub fn render_lobby(
                                                     this.toggle_theme(*checked, cx);
                                                 },
                                             )),
-                                    ),
+                                    )
+                                    .child({
+                                        let tip = t!("voice.settings_tooltip").into_owned();
+                                        Button::new("lobby-voice-settings")
+                                            .compact()
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::Settings)
+                                            .tooltip(tip.clone())
+                                            .accessibility_label(tip)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_voice_settings(window, cx);
+                                            }))
+                                    }),
                             ),
                     )
                     .child(

@@ -51,6 +51,7 @@ zune-jpeg = { workspace = true }
 
 cpal = { workspace = true }
 audiopus = { workspace = true }
+nnnoiseless = { workspace = true }
 
 thiserror = { workspace = true }
 anyhow = { workspace = true }
@@ -93,7 +94,7 @@ windows-core = "0.58"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.10"
+pipewire = { version = "0.10", features = ["v0_3_49"] }
 ashpd = { version = "0.14", default-features = false, features = ["screencast", "async-io"] }
 flate2 = "1"
 tar = "0.4"

@@ -51,6 +51,28 @@ fn default_true() -> bool {
     true
 }
 
+fn default_vad_threshold_db() -> i32 {
+    -45
+}
+
+fn default_ptt_key() -> String {
+    "v".to_string()
+}
+
+fn default_input_gain_pct() -> u32 {
+    100
+}
+
+/// Microphone activation policy for room voice chat.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum VoiceActivationMode {
+    /// Automatically transmit when microphone level crosses the configured dBFS threshold.
+    #[default]
+    VoiceActivity,
+    /// Transmit only while holding the configured Push-to-Talk key in the focused window.
+    PushToTalk,
+}
+
 /// Persistent user configuration and TOFU certificate pins.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
@@ -78,6 +100,33 @@ pub struct AppConfig {
     /// Explicitly chosen UI locale tag (or `None` to follow OS locale).
     #[serde(default)]
     pub locale: Option<String>,
+    /// Preferred microphone input device name (`None` uses the OS default input device).
+    #[serde(default)]
+    pub voice_input_device: Option<String>,
+    /// Preferred speaker/headphone output device name (`None` uses the OS default output device).
+    #[serde(default)]
+    pub voice_output_device: Option<String>,
+    /// Microphone activation mode (Voice Activity vs. Push-to-Talk).
+    #[serde(default)]
+    pub voice_activation_mode: VoiceActivationMode,
+    /// Voice Activity threshold in dBFS (`-70..=-10`, default `-45`).
+    #[serde(default = "default_vad_threshold_db")]
+    pub voice_vad_threshold_db: i32,
+    /// Lowercase key name used for Push-to-Talk while the window is focused (default `"v"`).
+    #[serde(default = "default_ptt_key")]
+    pub voice_ptt_key: String,
+    /// Whether `RNNoise` (`nnnoiseless`) noise suppression is enabled for microphone audio.
+    #[serde(default = "default_true")]
+    pub voice_noise_suppression: bool,
+    /// Microphone input gain percentage (`0..=200`, default `100`).
+    #[serde(default = "default_input_gain_pct")]
+    pub voice_input_gain_pct: u32,
+    /// Last saved local microphone mute state restored when joining a room.
+    #[serde(default)]
+    pub voice_muted: bool,
+    /// Last saved local deafen state restored when joining a room.
+    #[serde(default)]
+    pub voice_deafened: bool,
 }
 
 impl Default for AppConfig {
@@ -91,6 +140,15 @@ impl Default for AppConfig {
             fps: default_fps(),
             dark_mode: true,
             locale: None,
+            voice_input_device: None,
+            voice_output_device: None,
+            voice_activation_mode: VoiceActivationMode::VoiceActivity,
+            voice_vad_threshold_db: default_vad_threshold_db(),
+            voice_ptt_key: default_ptt_key(),
+            voice_noise_suppression: true,
+            voice_input_gain_pct: default_input_gain_pct(),
+            voice_muted: false,
+            voice_deafened: false,
         }
     }
 }
@@ -153,6 +211,14 @@ impl AppConfig {
         })?;
         if ![5, 15, 30, 60].contains(&cfg.fps) {
             cfg.fps = 60;
+        }
+        cfg.voice_vad_threshold_db = cfg.voice_vad_threshold_db.clamp(-70, -10);
+        cfg.voice_input_gain_pct = cfg.voice_input_gain_pct.clamp(0, 200);
+        if cfg.voice_ptt_key.trim().is_empty() {
+            cfg.voice_ptt_key = default_ptt_key();
+        }
+        if cfg.voice_deafened {
+            cfg.voice_muted = true;
         }
         Ok(cfg)
     }
@@ -266,5 +332,84 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    mod voice_config {
+        use super::*;
+
+        #[test]
+        fn loads_legacy_config_without_voice_fields_using_safe_defaults() {
+            let dir = std::env::temp_dir().join(format!("ss_voice_cfg_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp config dir");
+            let path = dir.join("config.json");
+            let legacy_json = r#"{"server_addr":"sfu.local:4433","nickname":"Alice","resolution":"R1080p","fps":60,"dark_mode":true}"#;
+            fs::write(&path, legacy_json).expect("write legacy json");
+
+            let loaded = AppConfig::load_from(&path).expect("load legacy config");
+            assert_eq!(loaded.voice_input_device, None);
+            assert_eq!(loaded.voice_output_device, None);
+            assert_eq!(
+                loaded.voice_activation_mode,
+                VoiceActivationMode::VoiceActivity
+            );
+            assert_eq!(loaded.voice_vad_threshold_db, -45);
+            assert_eq!(loaded.voice_ptt_key, "v");
+            assert!(loaded.voice_noise_suppression);
+            assert_eq!(loaded.voice_input_gain_pct, 100);
+            assert!(!loaded.voice_muted);
+            assert!(!loaded.voice_deafened);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn clamps_and_roundtrips_voice_preferences() {
+            let dir = std::env::temp_dir().join(format!("ss_voice_rt_{}", uuid::Uuid::new_v4()));
+            let path = dir.join("config.json");
+            let cfg = AppConfig {
+                voice_input_device: Some("USB Condenser Mic".to_string()),
+                voice_output_device: Some("Studio Headphones".to_string()),
+                voice_activation_mode: VoiceActivationMode::PushToTalk,
+                voice_vad_threshold_db: -5,
+                voice_ptt_key: "f4".to_string(),
+                voice_noise_suppression: false,
+                voice_input_gain_pct: 500,
+                voice_muted: false,
+                voice_deafened: true,
+                ..Default::default()
+            };
+            cfg.save_to(&path).expect("save voice config");
+
+            let loaded = AppConfig::load_from(&path).expect("load voice config");
+            assert_eq!(
+                loaded.voice_input_device.as_deref(),
+                Some("USB Condenser Mic")
+            );
+            assert_eq!(
+                loaded.voice_output_device.as_deref(),
+                Some("Studio Headphones")
+            );
+            assert_eq!(
+                loaded.voice_activation_mode,
+                VoiceActivationMode::PushToTalk
+            );
+            assert_eq!(
+                loaded.voice_vad_threshold_db, -10,
+                "VAD threshold above -10 dB must clamp to -10"
+            );
+            assert_eq!(loaded.voice_ptt_key, "f4");
+            assert!(!loaded.voice_noise_suppression);
+            assert_eq!(
+                loaded.voice_input_gain_pct, 200,
+                "input gain above 200% must clamp to 200"
+            );
+            assert!(
+                loaded.voice_muted,
+                "deafened config must enforce muted=true on load"
+            );
+            assert!(loaded.voice_deafened);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

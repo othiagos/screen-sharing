@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use desktop_client::media::mock::{MockAudioCapturer, MockVideoCapturer};
+use desktop_client::media::voice::{OpusVoiceEncoder, VOICE_FRAME_SAMPLES_20MS, VOICE_SAMPLE_RATE};
 use desktop_client::media::{
-    AudioCapturer, LocalBroadcastSession, MediaError, PeerAudioMixer, PeerMediaReceiver,
-    PeerVideoStore, RawAudioFrame, RawVideoFrame, VideoCapturer,
+    AudioCapturer, AudioTrackKind, LocalBroadcastSession, MediaError, PeerAudioMixer,
+    PeerMediaReceiver, PeerVideoStore, RawAudioFrame, RawVideoFrame, VideoCapturer,
 };
 use desktop_client::net::{
     ConnectOutcome, ConnectRequest, MediaSink, SfuClient, SfuEvent, connect_sfu,
@@ -14,8 +15,9 @@ use desktop_client::net::{
 use sfu_server::tls::TlsSource;
 use sfu_server::{SfuServerConfig, spawn_sfu_server};
 use shared_protocol::{
-    AudioCaptureMode, CaptureTarget, ControlErrorCode, PeerId, StreamConfig, TEXT_FOCUS_FPS,
-    TargetResolution,
+    AUDIO_FLAG_MONO, AUDIO_FLAG_OPUS, AUDIO_FLAG_VOICE, AudioCaptureMode, AudioPacketHeader,
+    CaptureTarget, ControlErrorCode, PeerId, StreamConfig, TEXT_FOCUS_FPS, TargetResolution,
+    VoicePeerState,
 };
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -759,6 +761,192 @@ async fn broadcaster_restart_resumes_viewer_audio_immediately() -> anyhow::Resul
     viewer.client.disconnect();
     broadcaster.cancel.cancel();
     viewer.cancel.cancel();
+    server_task.abort();
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_chat_delivers_audio_between_room_peers_and_respects_local_mute_and_deafen()
+-> anyhow::Result<()> {
+    let (bound_addr, fingerprint, _state, server_task) = spawn_sfu_server(SfuServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        auth_token: None,
+        tls: TlsSource::SelfSigned {
+            cert_dir: None,
+            extra_sans: vec![],
+        },
+    })
+    .await?;
+    let addr_str = bound_addr.to_string();
+
+    let mut alice = connect_peer(&addr_str, "Alice", None, &fingerprint).await?;
+    let mut bob = connect_peer(&addr_str, "Bob", None, &fingerprint).await?;
+    let mut carol = connect_peer(&addr_str, "Carol", None, &fingerprint).await?;
+
+    alice.client.create_room(None);
+    let (room_id, alice_id) = wait_for_event(&mut alice.events, Duration::from_secs(3), |ev| {
+        if let SfuEvent::RoomJoined {
+            room_id,
+            local_peer_id,
+            ..
+        } = ev
+        {
+            Some((room_id, local_peer_id))
+        } else {
+            None
+        }
+    })
+    .await?;
+
+    bob.client.join_room(room_id.clone(), None);
+    wait_for_event(&mut bob.events, Duration::from_secs(3), |ev| {
+        matches!(ev, SfuEvent::RoomJoined { .. }).then_some(())
+    })
+    .await?;
+
+    carol.client.join_room(room_id, None);
+    let carol_id = wait_for_event(&mut carol.events, Duration::from_secs(3), |ev| {
+        if let SfuEvent::RoomJoined { local_peer_id, .. } = ev {
+            Some(local_peer_id)
+        } else {
+            None
+        }
+    })
+    .await?;
+
+    // Synthesize 20 ms 48 kHz mono voice tone packets from Alice using OpusVoiceEncoder.
+    let mut voice_enc = OpusVoiceEncoder::new()?;
+    let mut mono = [0.0f32; VOICE_FRAME_SAMPLES_20MS];
+    for (i, sample) in mono.iter_mut().enumerate() {
+        let t = (i as f32) / (VOICE_SAMPLE_RATE as f32);
+        *sample = (2.0 * std::f32::consts::PI * 350.0 * t).sin() * 0.45;
+    }
+
+    // 1. Alice speaks without any screen broadcast -> both Bob and Carol must decode voice
+    //    and mark Alice as speaking.
+    for seq in 1..=6u32 {
+        let opus = voice_enc.encode_frame(&mono)?;
+        let hdr = AudioPacketHeader {
+            sender_id: alice_id,
+            audio_seq: seq,
+            timestamp_ms: seq * 20,
+            flags: AUDIO_FLAG_OPUS | AUDIO_FLAG_VOICE | AUDIO_FLAG_MONO,
+        };
+        alice.client.send_audio_packet(&hdr, &opus)?;
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let bob_pkts = bob
+            .audio_mixer
+            .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+            .map_or(0, |s| s.3);
+        let carol_pkts = carol
+            .audio_mixer
+            .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+            .map_or(0, |s| s.3);
+        if bob_pkts >= 4 && carol_pkts >= 4 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        bob.audio_mixer
+            .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+            .is_some_and(|s| s.3 >= 4),
+        "Bob must decode Alice's room voice packets without any video subscription"
+    );
+    assert!(
+        bob.audio_mixer.speaking_peers().contains(&alice_id),
+        "Bob's mixer must flag Alice as actively speaking"
+    );
+    assert!(
+        carol
+            .audio_mixer
+            .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+            .is_some_and(|s| s.3 >= 4),
+        "Carol must decode Alice's room voice packets without any video subscription"
+    );
+
+    // 2. Stopping a screen subscription via stop_peer must NOT wipe out Alice's voice track.
+    bob.receiver.stop_peer(alice_id);
+    assert!(
+        bob.audio_mixer
+            .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+            .is_some(),
+        "stop_peer must preserve active room voice track"
+    );
+
+    // 3. Bob locally mutes Alice on SFU; Carol deafens herself (propagated to Alice/Bob).
+    bob.client.set_voice_peer_muted(alice_id, true);
+    carol.client.set_voice_state(false, true);
+
+    let carol_state = wait_for_event(&mut alice.events, Duration::from_secs(3), |ev| match ev {
+        SfuEvent::PeerVoiceStateUpdated { peer_id, voice } if peer_id == carol_id => Some(voice),
+        _ => None,
+    })
+    .await?;
+    assert_eq!(
+        carol_state,
+        VoicePeerState {
+            muted: true,
+            deafened: true,
+        },
+        "deafened Carol must advertise muted=true, deafened=true to room peers"
+    );
+
+    // Ensure Bob's mute control is processed before sending the next batch.
+    sleep(Duration::from_millis(80)).await;
+    let bob_before = bob
+        .audio_mixer
+        .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+        .map_or(0, |s| s.3);
+    let carol_before = carol
+        .audio_mixer
+        .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+        .map_or(0, |s| s.3);
+
+    for seq in 7..=12u32 {
+        let opus = voice_enc.encode_frame(&mono)?;
+        let hdr = AudioPacketHeader {
+            sender_id: alice_id,
+            audio_seq: seq,
+            timestamp_ms: seq * 20,
+            flags: AUDIO_FLAG_OPUS | AUDIO_FLAG_VOICE | AUDIO_FLAG_MONO,
+        };
+        alice.client.send_audio_packet(&hdr, &opus)?;
+        sleep(Duration::from_millis(10)).await;
+    }
+    sleep(Duration::from_millis(120)).await;
+
+    let bob_after = bob
+        .audio_mixer
+        .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+        .map_or(0, |s| s.3);
+    let carol_after = carol
+        .audio_mixer
+        .peer_track_audio_stats(alice_id, AudioTrackKind::Voice)
+        .map_or(0, |s| s.3);
+    assert_eq!(
+        bob_after, bob_before,
+        "SFU must stop forwarding Alice's voice to Bob after SetVoicePeerMuted(true)"
+    );
+    assert_eq!(
+        carol_after, carol_before,
+        "SFU must stop forwarding Alice's voice to deafened Carol"
+    );
+
+    alice.receiver.stop_all();
+    bob.receiver.stop_all();
+    carol.receiver.stop_all();
+    alice.client.disconnect();
+    bob.client.disconnect();
+    carol.client.disconnect();
+    alice.cancel.cancel();
+    bob.cancel.cancel();
+    carol.cancel.cancel();
     server_task.abort();
 
     Ok(())

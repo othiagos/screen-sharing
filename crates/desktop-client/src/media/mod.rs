@@ -27,17 +27,20 @@ pub mod tile444;
 pub mod traits;
 /// Video scaling, SIMD color conversion, `OpenH264` codec wrapper, and native capture facade.
 pub mod video;
+/// Microphone capture, `RNNoise` denoising, VAD/Push-to-Talk gating, and Opus VOIP encoding.
+pub mod voice;
 
 use std::sync::Arc;
 
-pub use audio_out::{OpusAudioDecoder, OpusAudioEncoder, PeerAudioMixer};
+pub use audio_out::{AudioTrackKind, OpusAudioDecoder, OpusAudioEncoder, PeerAudioMixer};
 pub use pipeline::{
     BroadcastStats, DecodedVideoFrame, LocalBroadcastSession, PeerMediaReceiver, PeerVideoStore,
 };
 pub use traits::{
-    AudioCapturer, FrameBufferPool, MediaError, RawAudioFrame, RawVideoFrame, SharedFrameBuffer,
-    VideoCapturer,
+    AudioCapturer, AudioDeviceInfo, FrameBufferPool, MediaError, RawAudioFrame, RawVideoFrame,
+    SharedFrameBuffer, VideoCapturer,
 };
+pub use voice::{LocalVoiceSession, VoiceRuntimeSettings};
 
 /// Returns the default platform-specific [`AudioCapturer`] implementation.
 #[must_use]

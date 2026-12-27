@@ -23,7 +23,7 @@ pub type RoomId = String;
 pub type PeerId = Uuid;
 
 /// Wire protocol version negotiated during the initial [`ClientControl::Hello`] handshake.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// QUIC ALPN identifier negotiated during the TLS 1.3 handshake.
 pub const ALPN_SFU_QUIC: &[u8] = b"screenshare-sfu/1";
 
@@ -85,8 +85,12 @@ pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
 pub const VIDEO_FLAG_H264: u8 = 0x02;
 /// Video header flag indicating a 64×64 dirty-tile 4:4:4 payload.
 pub const VIDEO_FLAG_TILE_444: u8 = 0x04;
-/// Audio header flag indicating a 48 kHz stereo 20 ms Opus payload.
+/// Audio header flag indicating an Opus payload (48 kHz 20 ms frames).
 pub const AUDIO_FLAG_OPUS: u8 = 0x01;
+/// Audio header flag identifying room-wide microphone voice chat (independent of screen sharing).
+pub const AUDIO_FLAG_VOICE: u8 = 0x02;
+/// Audio header flag indicating a single-channel (mono) 48 kHz Opus payload.
+pub const AUDIO_FLAG_MONO: u8 = 0x04;
 
 /// Fixed 36-byte header for QUIC video frame unidirectional streams:
 /// `[kind(1), flags(1), reserved(2), frame_seq(4), timestamp_us(8), width(2), height(2), sender_uuid(16)]`.
@@ -429,6 +433,15 @@ pub struct StreamMetadata {
     pub codec_name: String,
 }
 
+/// Voice chat mute/deafen status advertised for a room participant.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct VoicePeerState {
+    /// Participant has muted their own microphone (always `true` when [`Self::deafened`] is set).
+    pub muted: bool,
+    /// Participant has deafened themselves (hears neither voice nor stream audio).
+    pub deafened: bool,
+}
+
 /// Participant metadata tracked inside a room.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerInfo {
@@ -438,6 +451,9 @@ pub struct PeerInfo {
     pub nickname: String,
     /// Metadata of the peer's active broadcast, if currently live.
     pub active_stream: Option<StreamMetadata>,
+    /// Current microphone mute and deafen status in voice chat.
+    #[serde(default)]
+    pub voice: VoicePeerState,
 }
 
 /// Machine-readable error codes sent in [`ServerControl::Error`].
@@ -516,6 +532,20 @@ pub enum ClientControl {
         /// Number of decoder errors observed since last report.
         decode_errors: u32,
     },
+    /// Updates the local participant's self-mute and self-deafen state for room voice chat.
+    SetVoiceState {
+        /// Whether the local microphone is muted.
+        muted: bool,
+        /// Whether incoming room voice and stream audio are deafened (implies `muted = true`).
+        deafened: bool,
+    },
+    /// Locally mutes or unmutes another participant's voice track on the SFU to save bandwidth.
+    SetVoicePeerMuted {
+        /// Session ID of the remote speaker to mute or unmute.
+        target_peer_id: PeerId,
+        /// `true` to stop forwarding voice packets from `target_peer_id` to this client.
+        muted: bool,
+    },
     /// Application-level RTT probe echoed back via [`ServerControl::Pong`].
     Ping {
         /// Client Unix timestamp in milliseconds.
@@ -573,6 +603,13 @@ pub enum ServerControl {
         min_fps_cap: Option<u8>,
         /// Classification of the congestion source.
         congestion_source: ThrottleReason,
+    },
+    /// Notifies room members that a peer's self-mute or self-deafen voice status changed.
+    PeerVoiceStateUpdated {
+        /// Participant whose voice status changed.
+        peer_id: PeerId,
+        /// Updated mute/deafen state.
+        voice: VoicePeerState,
     },
     /// Echoes a [`ClientControl::Ping`] timestamp for RTT calculation.
     Pong {
@@ -751,6 +788,18 @@ pub struct AudioPacketHeader {
 }
 
 impl AudioPacketHeader {
+    /// Returns `true` if [`AUDIO_FLAG_VOICE`] is set (room microphone voice chat).
+    #[must_use]
+    pub fn is_voice(&self) -> bool {
+        (self.flags & AUDIO_FLAG_VOICE) != 0
+    }
+
+    /// Returns `true` if [`AUDIO_FLAG_MONO`] is set.
+    #[must_use]
+    pub fn is_mono(&self) -> bool {
+        (self.flags & AUDIO_FLAG_MONO) != 0
+    }
+
     /// Appends the 28-byte encoded header to `dst`.
     pub fn encode_into(&self, dst: &mut BytesMut) {
         dst.put_u8(MEDIA_KIND_AUDIO);
@@ -979,7 +1028,15 @@ mod tests {
                         peer_id,
                         nickname: "Player1".to_string(),
                         active_stream: None,
+                        voice: VoicePeerState::default(),
                     }],
+                },
+                ServerControl::PeerVoiceStateUpdated {
+                    peer_id,
+                    voice: VoicePeerState {
+                        muted: true,
+                        deafened: false,
+                    },
                 },
                 ServerControl::BitrateHint {
                     target_max_bps: Some(1_200_000),
@@ -1140,7 +1197,51 @@ mod tests {
 
             let (dec_a_hdr, dec_opus) = AudioPacketHeader::decode(&a_pkt).expect("decode audio");
             assert_eq!(dec_a_hdr, a_hdr);
+            assert!(!dec_a_hdr.is_voice());
+            assert!(!dec_a_hdr.is_mono());
             assert_eq!(dec_opus, opus.as_slice());
+        }
+
+        #[test]
+        fn encodes_and_decodes_voice_audio_flags_and_voice_control_messages() {
+            let sender_id = Uuid::new_v4();
+            let voice_hdr = AudioPacketHeader {
+                sender_id,
+                audio_seq: 12,
+                timestamp_ms: 240,
+                flags: AUDIO_FLAG_OPUS | AUDIO_FLAG_VOICE | AUDIO_FLAG_MONO,
+            };
+            let packet =
+                encode_audio_packet(&voice_hdr, b"voice-opus").expect("encode voice audio packet");
+            let (decoded_hdr, payload) =
+                AudioPacketHeader::decode(&packet).expect("decode voice audio packet");
+            assert_eq!(decoded_hdr, voice_hdr);
+            assert!(
+                decoded_hdr.is_voice(),
+                "AUDIO_FLAG_VOICE must decode as voice"
+            );
+            assert!(decoded_hdr.is_mono(), "AUDIO_FLAG_MONO must decode as mono");
+            assert_eq!(payload, b"voice-opus");
+
+            let voice_controls = [
+                ClientControl::SetVoiceState {
+                    muted: true,
+                    deafened: true,
+                },
+                ClientControl::SetVoicePeerMuted {
+                    target_peer_id: sender_id,
+                    muted: true,
+                },
+            ];
+            for msg in voice_controls {
+                let framed = encode_control_frame(&msg).expect("encode voice ClientControl");
+                let decoded: ClientControl =
+                    decode_control_payload(&framed[4..]).expect("decode voice ClientControl");
+                assert_eq!(
+                    decoded, msg,
+                    "voice ClientControl must round-trip losslessly"
+                );
+            }
         }
 
         #[test]

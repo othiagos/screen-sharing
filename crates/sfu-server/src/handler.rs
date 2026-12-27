@@ -290,7 +290,12 @@ pub(crate) async fn handle_quic_connection(conn: Connection, state: Arc<SfuState
                                 if let Ok((hdr, _)) = AudioPacketHeader::decode(&raw)
                                     && hdr.sender_id == peer_id
                                 {
-                                    state_inner.forward_audio(peer_id, &Bytes::from(raw));
+                                    let bytes = Bytes::from(raw);
+                                    if hdr.is_voice() {
+                                        state_inner.forward_voice_audio(peer_id, &bytes);
+                                    } else {
+                                        state_inner.forward_audio(peer_id, &bytes);
+                                    }
                                 }
                             }
                             _ => {}
@@ -314,7 +319,11 @@ pub(crate) async fn handle_quic_connection(conn: Connection, state: Arc<SfuState
                     if let Ok((hdr, _)) = AudioPacketHeader::decode(&bytes)
                         && hdr.sender_id == peer_id
                     {
-                        state_dg_r.forward_audio(peer_id, &bytes);
+                        if hdr.is_voice() {
+                            state_dg_r.forward_voice_audio(peer_id, &bytes);
+                        } else {
+                            state_dg_r.forward_audio(peer_id, &bytes);
+                        }
                     }
                 }
             }
@@ -387,6 +396,15 @@ fn handle_client_control(
             decode_errors,
         } => {
             state.report_viewer_feedback(peer_id, broadcaster_id, queue_drops, decode_errors);
+        }
+        ClientControl::SetVoiceState { muted, deafened } => {
+            state.set_voice_state(peer_id, muted, deafened);
+        }
+        ClientControl::SetVoicePeerMuted {
+            target_peer_id,
+            muted,
+        } => {
+            state.set_voice_peer_muted(peer_id, target_peer_id, muted);
         }
         ClientControl::Ping { client_time_ms } => {
             peer.send_control(ServerControl::Pong { client_time_ms });

@@ -166,6 +166,179 @@ impl From<Vec<u8>> for SharedFrameBuffer {
     }
 }
 
+/// Human-readable audio input or output device exposed to the settings UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    /// Stable internal identifier persisted in `AppConfig` (e.g. `PipeWire` `node.name` on Linux
+    /// or WASAPI endpoint name on Windows).
+    pub id: String,
+    /// Clean human-friendly display name shown in device dropdowns.
+    pub label: String,
+}
+
+/// Formats raw `(id, nick, description)` entries (such as `PipeWire` audio nodes) into clean,
+/// deduplicated, human-readable [`AudioDeviceInfo`] items sorted by label.
+#[must_use]
+pub fn format_human_audio_devices(
+    raw: &[(String, Option<String>, Option<String>)],
+) -> Vec<AudioDeviceInfo> {
+    const GENERIC_NICKS: &[&str] = &[
+        "analog stereo",
+        "analog mono",
+        "digital stereo",
+        "digital stereo (iec958)",
+        "iec958",
+        "stereo",
+        "mono",
+        "output",
+        "input",
+        "usb audio",
+        "hd audio",
+        "built-in audio",
+    ];
+
+    let mut entries: Vec<(String, String, Option<String>)> = Vec::with_capacity(raw.len());
+    for (id, nick, description) in raw {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty()
+            || trimmed_id.eq_ignore_ascii_case("null")
+            || trimmed_id.eq_ignore_ascii_case("Dummy-Driver")
+            || trimmed_id.eq_ignore_ascii_case("Freewheel-Driver")
+        {
+            continue;
+        }
+        let clean_nick = nick
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                let lower = s.to_ascii_lowercase();
+                !GENERIC_NICKS.contains(&lower.as_str())
+            });
+        let clean_desc = description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let preferred_label = clean_nick.or(clean_desc).unwrap_or(trimmed_id).to_string();
+        entries.push((
+            trimmed_id.to_string(),
+            preferred_label,
+            clean_desc.map(str::to_string),
+        ));
+    }
+
+    // Disambiguate colliding labels using the fuller description when available.
+    let mut label_counts = std::collections::HashMap::<String, usize>::new();
+    for (_, label, _) in &entries {
+        *label_counts.entry(label.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+
+    let mut out: Vec<AudioDeviceInfo> = entries
+        .into_iter()
+        .map(|(id, label, desc)| {
+            let final_label = if label_counts
+                .get(&label.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                desc.unwrap_or(label)
+            } else {
+                label
+            };
+            AudioDeviceInfo {
+                id,
+                label: final_label,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out.dedup_by(|a, b| a.id == b.id);
+    out
+}
+
+/// Filters noisy low-level Linux ALSA virtual plugins (`dsnoop:`, `dmix:`, `plughw:`, `hw:`,
+/// `sysdefault:`, `null`, etc.) out of fallback `cpal` device lists and converts remaining entries
+/// into human-readable [`AudioDeviceInfo`] items.
+#[must_use]
+pub fn filter_fallback_cpal_devices(
+    raw_names: Vec<String>,
+    is_linux: bool,
+) -> Vec<AudioDeviceInfo> {
+    const LINUX_IGNORED_EXACT: &[&str] = &["null", "default", "pipewire", "pulse", "jack", "oss"];
+    const LINUX_IGNORED_PREFIXES: &[&str] = &[
+        "hw:",
+        "plughw:",
+        "dmix:",
+        "dsnoop:",
+        "sysdefault",
+        "surround",
+        "front:",
+        "rear:",
+        "center_lfe:",
+        "side:",
+        "iec958:",
+        "spdif:",
+        "hdmi:",
+        "usbstream:",
+        "speex",
+        "upmix",
+        "vdownmix",
+        "samplerate",
+        "lavrate",
+        "a52:",
+        "dca:",
+        "pipewire:",
+        "pulse:",
+    ];
+
+    let mut out = Vec::new();
+    for raw in raw_names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if is_linux {
+            let lower = name.to_ascii_lowercase();
+            if LINUX_IGNORED_EXACT.contains(&lower.as_str())
+                || LINUX_IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
+            {
+                continue;
+            }
+            let label = if let Some(card) = name.strip_prefix("default:CARD=") {
+                format!("Audio ({card})")
+            } else {
+                name.to_string()
+            };
+            out.push(AudioDeviceInfo {
+                id: name.to_string(),
+                label,
+            });
+        } else {
+            out.push(AudioDeviceInfo {
+                id: name.to_string(),
+                label: name.to_string(),
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out.dedup_by(|a, b| a.id == b.id);
+    out
+}
+
 /// Raw video frame produced by a [`VideoCapturer`] (RGBA or BGRA pixel order).
 #[derive(Debug, Clone)]
 pub struct RawVideoFrame {
@@ -332,5 +505,84 @@ mod tests {
         drop(big);
         assert_eq!(pool.buffers.lock().len(), 1);
         assert_eq!(pool.buffers.lock()[0].len(), len);
+    }
+
+    mod audio_device_labels {
+        use super::*;
+
+        #[test]
+        fn formats_pipewire_nodes_into_clean_human_labels_and_disambiguates_collisions() {
+            let raw = vec![
+                (
+                    "alsa_output.pci.Speaker".to_string(),
+                    Some("Speaker".to_string()),
+                    Some("Tiger Lake-LP Audio Controller Speaker".to_string()),
+                ),
+                (
+                    "alsa_output.usb1".to_string(),
+                    Some("Analog Stereo".to_string()),
+                    Some("HyperX Cloud II Headset".to_string()),
+                ),
+                (
+                    "alsa_output.hdmi1".to_string(),
+                    Some("HDMI Output".to_string()),
+                    Some("GPU HDMI 1".to_string()),
+                ),
+                (
+                    "alsa_output.hdmi2".to_string(),
+                    Some("HDMI Output".to_string()),
+                    Some("GPU HDMI 2".to_string()),
+                ),
+                ("Dummy-Driver".to_string(), None, Some("Dummy".to_string())),
+            ];
+
+            let formatted = format_human_audio_devices(&raw);
+            let labels: Vec<&str> = formatted.iter().map(|d| d.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                vec![
+                    "GPU HDMI 1",
+                    "GPU HDMI 2",
+                    "HyperX Cloud II Headset",
+                    "Speaker",
+                ],
+                "generic nicks should use description, colliding nicks should disambiguate, and dummy nodes must be dropped"
+            );
+        }
+
+        #[test]
+        fn filters_alsa_virtual_plugins_in_linux_fallback_while_keeping_windows_names() {
+            let alsa_raw = vec![
+                "null".to_string(),
+                "pipewire".to_string(),
+                "default".to_string(),
+                "sysdefault:CARD=sofhdadsp".to_string(),
+                "hw:CARD=sofhdadsp,DEV=0".to_string(),
+                "plughw:CARD=sofhdadsp,DEV=0".to_string(),
+                "dmix:CARD=sofhdadsp,DEV=0".to_string(),
+                "dsnoop:CARD=sofhdadsp,DEV=0".to_string(),
+                "default:CARD=sofhdadsp".to_string(),
+            ];
+            let linux_filtered = filter_fallback_cpal_devices(alsa_raw, true);
+            assert_eq!(
+                linux_filtered,
+                vec![AudioDeviceInfo {
+                    id: "default:CARD=sofhdadsp".to_string(),
+                    label: "Audio (sofhdadsp)".to_string(),
+                }],
+                "ALSA virtual plugins like dsnoop/dmix/plughw/hw must be filtered out"
+            );
+
+            let win_raw = vec![
+                "Speakers (Realtek(R) Audio)".to_string(),
+                "Microphone (HyperX Cloud II)".to_string(),
+            ];
+            let win_filtered = filter_fallback_cpal_devices(win_raw, false);
+            assert_eq!(
+                win_filtered.len(),
+                2,
+                "Windows WASAPI human-readable names must be preserved verbatim"
+            );
+        }
     }
 }

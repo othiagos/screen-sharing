@@ -10,8 +10,8 @@ use desktop_client::install::{
     APP_ID, CliAction, cli_help_text, cli_version_text, install_current_user, parse_cli_args,
     uninstall_current_user,
 };
-use desktop_client::ui::AppView;
-use gpui_kit::component::{Theme, ThemeMode};
+use desktop_client::ui::{AppAssets, AppView, apply_app_theme};
+use gpui_kit::component::ThemeMode;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use tracing_subscriber::EnvFilter;
 
@@ -141,11 +141,11 @@ fn main() -> Result<()> {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             desktop_client::i18n::apply_locale(initial_locale);
-            Theme::change(initial_mode, None, cx);
+            apply_app_theme(initial_mode, cx);
 
             let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
             let options = WindowOptions {

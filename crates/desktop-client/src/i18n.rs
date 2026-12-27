@@ -285,4 +285,37 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn translates_push_to_talk_labels_in_all_locales() {
+        assert_eq!(t!("voice.mode_vad", locale = "en"), "Voice Activity");
+        assert_eq!(t!("voice.mode_vad", locale = "es"), "Actividad de voz");
+        assert_eq!(t!("voice.mode_vad", locale = "pt-BR"), "Detecção de voz");
+
+        assert_eq!(t!("voice.mode_ptt", locale = "en"), "Push-to-Talk");
+        assert_eq!(t!("voice.mode_ptt", locale = "es"), "Pulsar para hablar");
+        assert_eq!(
+            t!("voice.mode_ptt", locale = "pt-BR"),
+            "Pressione para Falar"
+        );
+
+        assert_eq!(
+            t!("voice.ptt_status", locale = "pt-BR", key = "V"),
+            "Pressione para Falar (V)"
+        );
+        assert_eq!(
+            t!("voice.ptt_status", locale = "es", key = "V"),
+            "Pulsar para hablar (V)"
+        );
+
+        for loc in ["es", "pt-BR"] {
+            for key in ["voice.mode_ptt", "voice.ptt_key"] {
+                let translated = t!(key, locale = loc);
+                assert!(
+                    !translated.contains("Push-to-Talk"),
+                    "{key} in locale '{loc}' must be translated, got '{translated}'"
+                );
+            }
+        }
+    }
 }

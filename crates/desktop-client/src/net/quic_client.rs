@@ -12,8 +12,8 @@ use shared_protocol::{
     AUDIO_HEADER_LEN, AudioPacketHeader, ClientControl, ControlErrorCode, MAX_AUDIO_PACKET_BYTES,
     MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, MEDIA_KIND_AUDIO, MEDIA_KIND_VIDEO,
     PROTOCOL_VERSION, PeerId, PeerInfo, RoomId, ServerControl, StreamMetadata, ThrottleReason,
-    VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN, VideoFrameHeader, decode_control_payload,
-    encode_audio_packet, encode_control_frame, encode_video_packet,
+    VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN, VideoFrameHeader, VoicePeerState,
+    decode_control_payload, encode_audio_packet, encode_control_frame, encode_video_packet,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -92,6 +92,13 @@ pub enum SfuEvent {
         peer_id: PeerId,
         /// New stream metadata, or `None` if broadcasting stopped.
         metadata: Option<StreamMetadata>,
+    },
+    /// Another participant updated their self-mute or self-deafen voice chat state.
+    PeerVoiceStateUpdated {
+        /// Participant's session ID.
+        peer_id: PeerId,
+        /// Updated voice mute/deafen state.
+        voice: VoicePeerState,
     },
     /// Server requested an immediate keyframe from the local broadcaster.
     ForceKeyframe,
@@ -454,6 +461,22 @@ impl SfuClient {
         });
     }
 
+    /// Updates local self-mute and self-deafen state for room voice chat.
+    pub fn set_voice_state(&self, muted: bool, deafened: bool) {
+        self.send_control(ClientControl::SetVoiceState {
+            muted: muted || deafened,
+            deafened,
+        });
+    }
+
+    /// Tells the SFU to skip or resume forwarding voice audio from `target_peer_id` to this client.
+    pub fn set_voice_peer_muted(&self, target_peer_id: PeerId, muted: bool) {
+        self.send_control(ClientControl::SetVoicePeerMuted {
+            target_peer_id,
+            muted,
+        });
+    }
+
     /// Consumes and resets any server-requested IDR keyframe trigger.
     #[must_use]
     pub fn take_force_keyframe(&self) -> bool {
@@ -714,6 +737,9 @@ fn spawn_control_reader(
                         peer_id,
                         metadata: None,
                     });
+                }
+                ServerControl::PeerVoiceStateUpdated { peer_id, voice } => {
+                    let _ = event_tx.send(SfuEvent::PeerVoiceStateUpdated { peer_id, voice });
                 }
                 ServerControl::ForceKeyframe => {
                     force_keyframe.store(true, Ordering::Release);
