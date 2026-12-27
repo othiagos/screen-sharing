@@ -382,7 +382,6 @@ impl AppView {
                 }
                 match outcome {
                     Ok(Ok(ConnectOutcome::Connected(sfu))) => {
-                        app.is_connecting = false;
                         app.media_receiver.attach_sfu(Some(sfu.clone()));
                         app.local_peer_id = Some(sfu.local_peer_id());
                         if app.pending_create_room {
@@ -684,6 +683,7 @@ impl AppView {
         };
         if subscribe {
             self.subscribed_peers.insert(peer_id);
+            self.media_receiver.begin_peer(peer_id);
             sfu.set_subscription(peer_id, true, true);
             sfu.request_keyframe(peer_id);
         } else {
@@ -774,6 +774,7 @@ impl AppView {
         } else {
             self.local_broadcast = None;
         }
+        self.event_rx = None;
         self.reset_stage_state(Some(window), cx);
         self.status_message = None;
         cx.notify();
@@ -965,7 +966,7 @@ impl AppView {
                     }
                     if stopped {
                         self.subscribed_peers.remove(&peer_id);
-                        self.video_store.remove_peer(peer_id);
+                        self.media_receiver.stop_peer(peer_id);
                         if matches!(self.stage_layout, StageLayout::Focus(VideoTileKey::Remote(id)) if id == peer_id)
                         {
                             self.stage_layout = StageLayout::Grid;

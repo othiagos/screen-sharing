@@ -1,6 +1,6 @@
 //! Receive-side per-peer decode workers, `PeerVideoStore`, and local broadcast pipeline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -224,6 +224,7 @@ pub struct PeerMediaReceiver {
     video_store: Arc<PeerVideoStore>,
     audio_mixer: PeerAudioMixer,
     decoders: Mutex<HashMap<PeerId, PeerDecoderHandle>>,
+    ignored_peers: Mutex<HashSet<PeerId>>,
     sfu_handle: Mutex<Option<SfuClient>>,
     on_frame_notify: Mutex<Option<FrameNotifier>>,
     feedback_state: Mutex<HashMap<PeerId, PeerFeedbackWindow>>,
@@ -237,6 +238,7 @@ impl PeerMediaReceiver {
             video_store,
             audio_mixer,
             decoders: Mutex::new(HashMap::new()),
+            ignored_peers: Mutex::new(HashSet::new()),
             sfu_handle: Mutex::new(None),
             on_frame_notify: Mutex::new(None),
             feedback_state: Mutex::new(HashMap::new()),
@@ -253,8 +255,15 @@ impl PeerMediaReceiver {
         *self.on_frame_notify.lock() = Some(cb);
     }
 
+    /// Clears any ignored marker and stale audio track before subscribing to `peer_id`.
+    pub fn begin_peer(&self, peer_id: PeerId) {
+        self.ignored_peers.lock().remove(&peer_id);
+        self.audio_mixer.remove_peer(peer_id);
+    }
+
     /// Stops decoding and clears buffered media state for a single remote `peer_id`.
     pub fn stop_peer(&self, peer_id: PeerId) {
+        self.ignored_peers.lock().insert(peer_id);
         if let Some(handle) = self.decoders.lock().remove(&peer_id) {
             handle.cancel.cancel();
         }
@@ -264,6 +273,7 @@ impl PeerMediaReceiver {
 
     /// Stops all peer decoder workers and clears all video and audio buffers.
     pub fn stop_all(&self) {
+        self.ignored_peers.lock().clear();
         let mut guard = self.decoders.lock();
         for (_, handle) in guard.drain() {
             handle.cancel.cancel();
@@ -446,6 +456,9 @@ impl PeerMediaReceiver {
 
 impl MediaSink for PeerMediaReceiver {
     fn on_video_frame(&self, header: VideoFrameHeader, payload: Bytes) {
+        if self.ignored_peers.lock().contains(&header.sender_id) {
+            return;
+        }
         let sender = self.get_or_spawn_decoder(header.sender_id);
         if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send((header, payload)) {
             if let Some(sfu) = self.sfu_handle.lock().as_ref() {
@@ -456,6 +469,9 @@ impl MediaSink for PeerMediaReceiver {
     }
 
     fn on_audio_packet(&self, header: AudioPacketHeader, payload: Bytes) {
+        if self.ignored_peers.lock().contains(&header.sender_id) {
+            return;
+        }
         self.audio_mixer
             .push_opus_packet(header.sender_id, header.audio_seq, &payload);
     }
@@ -948,5 +964,69 @@ impl Drop for LocalBroadcastSession {
     fn drop(&mut self) {
         self.stopped_manually.store(true, Ordering::Release);
         self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::mock::MockAudioCapturer;
+
+    mod receiver_lifecycle {
+        use super::*;
+
+        #[test]
+        fn drops_in_flight_audio_after_stop_peer_until_begin_peer() {
+            let cancel = CancellationToken::new();
+            let video_store = PeerVideoStore::new();
+            let audio_mixer = PeerAudioMixer::new_headless(cancel);
+            let receiver = PeerMediaReceiver::new(video_store, audio_mixer.clone());
+            let peer_id = PeerId::new_v4();
+
+            let mut encoder = OpusAudioEncoder::new().expect("init Opus encoder");
+            let mut phase = 0.0f32;
+            let pkt1 = Bytes::from(
+                encoder
+                    .encode_frame(&MockAudioCapturer::generate_sine_frame(&mut phase, 440.0))
+                    .expect("encode pkt1"),
+            );
+            let pkt2 = Bytes::from(
+                encoder
+                    .encode_frame(&MockAudioCapturer::generate_sine_frame(&mut phase, 440.0))
+                    .expect("encode pkt2"),
+            );
+
+            let make_hdr = |seq: u32| AudioPacketHeader {
+                sender_id: peer_id,
+                audio_seq: seq,
+                timestamp_ms: seq * 20,
+                flags: AUDIO_FLAG_OPUS,
+            };
+
+            receiver.on_audio_packet(make_hdr(1), pkt1.clone());
+            assert!(
+                audio_mixer.peer_audio_stats(peer_id).is_some(),
+                "initial audio packet should create a peer track"
+            );
+
+            // Stop watching -> in-flight audio packets must NOT resurrect the peer track.
+            receiver.stop_peer(peer_id);
+            receiver.on_audio_packet(make_hdr(2), pkt2);
+            assert!(
+                audio_mixer.peer_audio_stats(peer_id).is_none(),
+                "in-flight packet after stop_peer must be ignored"
+            );
+
+            // Re-subscribing via begin_peer re-enables audio cleanly starting from seq=1.
+            receiver.begin_peer(peer_id);
+            receiver.on_audio_packet(make_hdr(1), pkt1);
+            let stats = audio_mixer
+                .peer_audio_stats(peer_id)
+                .expect("track should recreate cleanly after begin_peer");
+            assert_eq!(
+                stats.3, 1,
+                "first post-resubscribe packet must decode immediately"
+            );
+        }
     }
 }

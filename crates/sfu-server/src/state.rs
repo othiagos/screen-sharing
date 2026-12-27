@@ -1,7 +1,7 @@
 //! Concurrent room, peer, subscription, media forwarding, and viewer-congestion state for the SFU.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -13,6 +13,7 @@ use shared_protocol::{
     SFU_MINORITY_FLOOR_BPS, ServerControl, StreamMetadata, ThrottleReason,
 };
 use tokio::sync::mpsc;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(1500);
@@ -24,6 +25,7 @@ const VIEWER_DECREASE_COOLDOWN: Duration = Duration::from_millis(700);
 const VIEWER_INCREASE_INTERVAL: Duration = Duration::from_millis(1500);
 const VIEWER_STABLE_BEFORE_PROBE: Duration = Duration::from_millis(2000);
 const HINT_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1500);
+const AUDIO_DROP_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub(crate) enum OutboundMedia {
@@ -186,6 +188,8 @@ pub(crate) struct ConnectedPeer {
     last_keyframe_req: Mutex<Option<Instant>>,
     severe_majority_since: Mutex<Option<Instant>>,
     last_sent_hint: Mutex<Option<SentHintState>>,
+    last_audio_drop_warn: Mutex<Option<Instant>>,
+    suppressed_audio_drops: AtomicU64,
 }
 
 impl ConnectedPeer {
@@ -213,6 +217,8 @@ impl ConnectedPeer {
             last_keyframe_req: Mutex::new(None),
             severe_majority_since: Mutex::new(None),
             last_sent_hint: Mutex::new(None),
+            last_audio_drop_warn: Mutex::new(None),
+            suppressed_audio_drops: AtomicU64::new(0),
         };
         (peer, video_rx, audio_rx)
     }
@@ -550,6 +556,13 @@ impl SfuState {
             if let Some(subs) = room.subscriptions.get(&broadcaster_id) {
                 subs.remove(&viewer_id);
             }
+            info!(
+                %viewer_id,
+                %broadcaster_id,
+                video,
+                audio,
+                "Updated viewer subscription"
+            );
             Self::recompute_broadcaster_hint(&room, broadcaster_id, Instant::now());
             return;
         }
@@ -557,6 +570,14 @@ impl SfuState {
         let subs = room.subscriptions.entry(broadcaster_id).or_default();
         subs.insert(viewer_id, ViewerSubscription::new(video, audio));
         drop(subs);
+
+        info!(
+            %viewer_id,
+            %broadcaster_id,
+            video,
+            audio,
+            "Updated viewer subscription"
+        );
 
         if video {
             if let Some(broadcaster) = room.peers.get(&broadcaster_id) {
@@ -865,9 +886,42 @@ impl SfuState {
                 continue;
             }
             if let Some(viewer) = room.peers.get(&viewer_id) {
-                let _ = viewer.audio_tx.try_send(OutboundMedia::Audio {
+                match viewer.audio_tx.try_send(OutboundMedia::Audio {
                     packet: packet.clone(),
-                });
+                }) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let mut guard = viewer.last_audio_drop_warn.lock();
+                        if guard.is_none_or(|prev| prev.elapsed() >= AUDIO_DROP_WARN_INTERVAL) {
+                            *guard = Some(Instant::now());
+                            let suppressed =
+                                viewer.suppressed_audio_drops.swap(0, Ordering::AcqRel);
+                            drop(guard);
+                            warn!(
+                                %broadcaster_id,
+                                %viewer_id,
+                                suppressed,
+                                "Dropped outbound audio packet: viewer audio_tx queue full"
+                            );
+                        } else {
+                            viewer
+                                .suppressed_audio_drops
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        let mut guard = viewer.last_audio_drop_warn.lock();
+                        if guard.is_none_or(|prev| prev.elapsed() >= AUDIO_DROP_WARN_INTERVAL) {
+                            *guard = Some(Instant::now());
+                            drop(guard);
+                            warn!(
+                                %broadcaster_id,
+                                %viewer_id,
+                                "Dropped outbound audio packet: viewer audio_tx closed"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

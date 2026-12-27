@@ -602,3 +602,164 @@ async fn test_reading_mode_5fps_vbr_stream_end_to_end() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn broadcaster_restart_resumes_viewer_audio_immediately() -> anyhow::Result<()> {
+    let (bound_addr, fingerprint, _state, server_task) = spawn_sfu_server(SfuServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        auth_token: None,
+        tls: TlsSource::SelfSigned {
+            cert_dir: None,
+            extra_sans: vec![],
+        },
+    })
+    .await?;
+    let addr_str = bound_addr.to_string();
+
+    let mut broadcaster = connect_peer(&addr_str, "RestartHost", None, &fingerprint).await?;
+    let broadcaster_id = broadcaster.client.local_peer_id();
+    broadcaster.client.create_room(None);
+    let room_id = wait_for_event(&mut broadcaster.events, Duration::from_secs(3), |ev| {
+        if let SfuEvent::RoomJoined { room_id, .. } = ev {
+            Some(room_id)
+        } else {
+            None
+        }
+    })
+    .await?;
+
+    let mut viewer = connect_peer(&addr_str, "RestartViewer", None, &fingerprint).await?;
+    viewer.client.join_room(room_id, None);
+    wait_for_event(&mut viewer.events, Duration::from_secs(3), |ev| {
+        if let SfuEvent::RoomJoined { .. } = ev {
+            Some(())
+        } else {
+            None
+        }
+    })
+    .await?;
+
+    let stream_cfg = StreamConfig {
+        target: CaptureTarget::Monitor {
+            id: 0,
+            name: "RestartMonitor".to_string(),
+        },
+        resolution: TargetResolution::R720p,
+        fps: 30,
+        audio_mode: AudioCaptureMode::SystemGlobal,
+    };
+
+    // 1. Start first broadcast and verify viewer decodes audio packets.
+    let video_cap_first: Arc<dyn VideoCapturer> = Arc::new(MockVideoCapturer::new(320, 180));
+    let audio_cap_first: Arc<dyn AudioCapturer> = Arc::new(MockAudioCapturer::new());
+    let first_broadcast = LocalBroadcastSession::start_with_capturers(
+        &broadcaster.client,
+        &stream_cfg,
+        &video_cap_first,
+        &audio_cap_first,
+        &broadcaster.video_store,
+        None,
+    )?;
+
+    wait_for_event(&mut viewer.events, Duration::from_secs(3), |ev| match ev {
+        SfuEvent::PeerBroadcastUpdated {
+            peer_id,
+            metadata: Some(_),
+        } if peer_id == broadcaster_id => Some(()),
+        _ => None,
+    })
+    .await?;
+
+    viewer.receiver.begin_peer(broadcaster_id);
+    viewer.client.set_subscription(broadcaster_id, true, true);
+    viewer.client.request_keyframe(broadcaster_id);
+
+    let first_deadline = Instant::now() + Duration::from_secs(4);
+    let mut first_audio_pkts = 0u64;
+    while Instant::now() < first_deadline {
+        first_audio_pkts = viewer
+            .audio_mixer
+            .peer_audio_stats(broadcaster_id)
+            .map_or(0, |s| s.3);
+        if first_audio_pkts >= 10 {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        first_audio_pkts >= 10,
+        "viewer expected >= 10 decoded Opus packets in first broadcast, got {first_audio_pkts}"
+    );
+
+    // 2. Stop first broadcast; mirror AppView cleanup on PeerBroadcastUpdated(None).
+    first_broadcast.stop(&broadcaster.client);
+    wait_for_event(&mut viewer.events, Duration::from_secs(3), |ev| match ev {
+        SfuEvent::PeerBroadcastUpdated {
+            peer_id,
+            metadata: None,
+        } if peer_id == broadcaster_id => Some(()),
+        _ => None,
+    })
+    .await?;
+    viewer.receiver.stop_peer(broadcaster_id);
+    assert!(
+        viewer
+            .audio_mixer
+            .peer_audio_stats(broadcaster_id)
+            .is_none(),
+        "stop_peer on broadcast end must clear stale audio track"
+    );
+
+    // 3. Immediately restart broadcast (audio_seq restarts at 1) and re-subscribe viewer.
+    let video_cap_second: Arc<dyn VideoCapturer> = Arc::new(MockVideoCapturer::new(320, 180));
+    let audio_cap_second: Arc<dyn AudioCapturer> = Arc::new(MockAudioCapturer::new());
+    let second_broadcast = LocalBroadcastSession::start_with_capturers(
+        &broadcaster.client,
+        &stream_cfg,
+        &video_cap_second,
+        &audio_cap_second,
+        &broadcaster.video_store,
+        None,
+    )?;
+
+    wait_for_event(&mut viewer.events, Duration::from_secs(3), |ev| match ev {
+        SfuEvent::PeerBroadcastUpdated {
+            peer_id,
+            metadata: Some(_),
+        } if peer_id == broadcaster_id => Some(()),
+        _ => None,
+    })
+    .await?;
+
+    viewer.receiver.begin_peer(broadcaster_id);
+    viewer.client.set_subscription(broadcaster_id, true, true);
+    viewer.client.request_keyframe(broadcaster_id);
+
+    let second_deadline = Instant::now() + Duration::from_secs(4);
+    let mut second_audio_pkts = 0u64;
+    while Instant::now() < second_deadline {
+        second_audio_pkts = viewer
+            .audio_mixer
+            .peer_audio_stats(broadcaster_id)
+            .map_or(0, |s| s.3);
+        if second_audio_pkts >= 10 {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        second_audio_pkts >= 10,
+        "viewer expected >= 10 decoded Opus packets immediately after restart, got {second_audio_pkts}"
+    );
+
+    second_broadcast.stop(&broadcaster.client);
+    broadcaster.receiver.stop_all();
+    viewer.receiver.stop_all();
+    broadcaster.client.disconnect();
+    viewer.client.disconnect();
+    broadcaster.cancel.cancel();
+    viewer.cancel.cancel();
+    server_task.abort();
+
+    Ok(())
+}

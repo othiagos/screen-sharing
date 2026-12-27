@@ -324,6 +324,7 @@ pub async fn connect_sfu(
     let sfu_bitrate_hint = Arc::new(Mutex::new(None));
     let bytes_sent = Arc::new(AtomicU64::new(0));
     let bytes_received = Arc::new(AtomicU64::new(0));
+    let logged_first_audio = Arc::new(AtomicBool::new(false));
 
     spawn_control_writer(ctrl_send, ctrl_rx, cancel.clone());
     spawn_control_reader(
@@ -339,12 +340,14 @@ pub async fn connect_sfu(
         conn.clone(),
         media_sink.clone(),
         Arc::clone(&bytes_received),
+        Arc::clone(&logged_first_audio),
         cancel.clone(),
     );
     spawn_datagram_audio_reader(
         conn.clone(),
         media_sink,
         Arc::clone(&bytes_received),
+        logged_first_audio,
         cancel.clone(),
     );
 
@@ -355,6 +358,7 @@ pub async fn connect_sfu(
         let ev = event_tx;
         tokio::spawn(async move {
             let (kind, reason) = tokio::select! {
+                biased;
                 () = cancel_watch.cancelled() => return,
                 closed = conn_watch.closed() => (
                     DisconnectKind::from_connection_error(&closed),
@@ -764,6 +768,7 @@ fn spawn_uni_media_acceptor(
     conn: Connection,
     media_sink: Arc<dyn MediaSink>,
     bytes_received: Arc<AtomicU64>,
+    logged_first_audio: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -781,8 +786,9 @@ fn spawn_uni_media_acceptor(
 
             let sink = Arc::clone(&media_sink);
             let rx_bytes = Arc::clone(&bytes_received);
+            let first_audio = Arc::clone(&logged_first_audio);
             tokio::spawn(async move {
-                if let Err(err) = read_uni_media_stream(recv, sink, rx_bytes).await {
+                if let Err(err) = read_uni_media_stream(recv, sink, rx_bytes, first_audio).await {
                     debug!("Dropping malformed incoming QUIC UniStream: {err}");
                 }
             });
@@ -794,6 +800,7 @@ async fn read_uni_media_stream(
     mut recv: RecvStream,
     media_sink: Arc<dyn MediaSink>,
     bytes_received: Arc<AtomicU64>,
+    logged_first_audio: Arc<AtomicBool>,
 ) -> Result<(), NetworkError> {
     let buf = recv
         .read_to_end(VIDEO_HEADER_LEN + MAX_VIDEO_FRAME_BYTES)
@@ -818,6 +825,14 @@ async fn read_uni_media_stream(
             });
         }
         let (header, payload) = AudioPacketHeader::decode(&buf)?;
+        if !logged_first_audio.swap(true, Ordering::AcqRel) {
+            info!(
+                transport = "unistream",
+                sender = %header.sender_id,
+                seq = header.audio_seq,
+                "Received first audio packet"
+            );
+        }
         media_sink.on_audio_packet(header, Bytes::copy_from_slice(payload));
         return Ok(());
     }
@@ -829,24 +844,58 @@ fn spawn_datagram_audio_reader(
     conn: Connection,
     media_sink: Arc<dyn MediaSink>,
     bytes_received: Arc<AtomicU64>,
+    logged_first_audio: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) {
+    const DECODE_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
     tokio::spawn(async move {
+        let mut last_decode_warn: Option<Instant> = None;
+        let mut suppressed_decode_errors: u64 = 0;
+
         loop {
             let datagram = tokio::select! {
+                biased;
                 () = cancel.cancelled() => break,
                 res = conn.read_datagram() => match res {
                     Ok(d) => d,
                     Err(err) => {
-                        debug!("QUIC read_datagram ended: {err}");
+                        if cancel.is_cancelled() {
+                            debug!("QUIC read_datagram ended after cancel: {err}");
+                        } else {
+                            warn!("QUIC audio datagram reader stopped unexpectedly: {err}");
+                        }
                         break;
                     }
                 }
             };
 
             bytes_received.fetch_add(datagram.len() as u64, Ordering::Relaxed);
-            if let Ok((header, payload)) = AudioPacketHeader::decode(&datagram) {
-                media_sink.on_audio_packet(header, Bytes::copy_from_slice(payload));
+            match AudioPacketHeader::decode(&datagram) {
+                Ok((header, payload)) => {
+                    if !logged_first_audio.swap(true, Ordering::AcqRel) {
+                        info!(
+                            transport = "datagram",
+                            sender = %header.sender_id,
+                            seq = header.audio_seq,
+                            "Received first audio packet"
+                        );
+                    }
+                    media_sink.on_audio_packet(header, Bytes::copy_from_slice(payload));
+                }
+                Err(err) => {
+                    if last_decode_warn.is_none_or(|prev| prev.elapsed() >= DECODE_WARN_INTERVAL) {
+                        let suppressed = suppressed_decode_errors;
+                        suppressed_decode_errors = 0;
+                        last_decode_warn = Some(Instant::now());
+                        warn!(
+                            bytes = datagram.len(),
+                            suppressed, "Malformed incoming audio datagram: {err}"
+                        );
+                    } else {
+                        suppressed_decode_errors = suppressed_decode_errors.saturating_add(1);
+                    }
+                }
             }
         }
     });

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use quinn::{Connection, RecvStream, SendStream};
+use quinn::{Connection, RecvStream, SendDatagramError, SendStream};
 use shared_protocol::{
     AUDIO_HEADER_LEN, AudioPacketHeader, ClientControl, ControlErrorCode, MAX_AUDIO_PACKET_BYTES,
     MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, MEDIA_KIND_AUDIO, MEDIA_KIND_VIDEO,
@@ -15,7 +15,7 @@ use shared_protocol::{
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::SfuError;
@@ -199,16 +199,56 @@ pub(crate) async fn handle_quic_connection(conn: Connection, state: Arc<SfuState
     let conn_aud_w = conn.clone();
     let cancel_aud_w = cancel.clone();
     let audio_writer = tokio::spawn(async move {
+        const WARN_INTERVAL: Duration = Duration::from_secs(5);
+        let mut last_dg_warn: Option<Instant> = None;
+        let mut last_uni_warn: Option<Instant> = None;
+
         loop {
             tokio::select! {
                 () = cancel_aud_w.cancelled() => break,
                 maybe_item = audio_rx.recv() => {
                     let Some(OutboundMedia::Audio { packet, .. }) = maybe_item else { break };
-                    if conn_aud_w.send_datagram(packet.clone()).is_err()
-                        && let Ok(mut stream) = conn_aud_w.open_uni().await
-                    {
-                        let _ = stream.write_all(&packet).await;
-                        let _ = stream.finish();
+                    match conn_aud_w.send_datagram(packet.clone()) {
+                        Ok(()) => {}
+                        Err(SendDatagramError::ConnectionLost(err)) => {
+                            debug!(%peer_id, "Outbound audio writer stopped (connection lost): {err}");
+                            break;
+                        }
+                        Err(err) => {
+                            if last_dg_warn.is_none_or(|prev| prev.elapsed() >= WARN_INTERVAL) {
+                                last_dg_warn = Some(Instant::now());
+                                warn!(
+                                    %peer_id,
+                                    "Outbound audio send_datagram failed; falling back to UniStream: {err}"
+                                );
+                            }
+                            match conn_aud_w.open_uni().await {
+                                Ok(mut stream) => {
+                                    if let Err(write_err) = stream.write_all(&packet).await
+                                        && last_uni_warn
+                                            .is_none_or(|prev| prev.elapsed() >= WARN_INTERVAL)
+                                    {
+                                        last_uni_warn = Some(Instant::now());
+                                        warn!(
+                                            %peer_id,
+                                            "Audio UniStream fallback write_all failed: {write_err}"
+                                        );
+                                    }
+                                    let _ = stream.finish();
+                                }
+                                Err(open_err) => {
+                                    if last_uni_warn
+                                        .is_none_or(|prev| prev.elapsed() >= WARN_INTERVAL)
+                                    {
+                                        last_uni_warn = Some(Instant::now());
+                                        warn!(
+                                            %peer_id,
+                                            "Audio UniStream fallback open_uni failed: {open_err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
