@@ -16,6 +16,9 @@ jobs:
     name: Linux (Test & Build x64)
     runs-on: ubuntu-latest
     steps:
+      - name: Configure Git line endings (LF)
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -102,6 +105,9 @@ jobs:
     env:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
+      - name: Configure Git line endings (LF)
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
