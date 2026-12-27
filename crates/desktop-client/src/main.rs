@@ -105,6 +105,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    desktop_client::updater::cleanup_previous_exe_backup();
+
     #[cfg(target_os = "windows")]
     // SAFETY: Setting per-monitor DPI awareness before any Win32 window is created is a safe
     // process-wide Win32 API call that takes a predefined constant handle.

@@ -1,5 +1,5 @@
 use crate::i18n::video_mode_label;
-use crate::ui::app_view::{AppView, StageLayout};
+use crate::ui::app_view::{AppView, StageLayout, render_update_button};
 use crate::ui::video_surface::{
     VideoSlot, VideoTileKey, VideoTileOptions, VideoTileStats, format_friendly_resolution,
     friendly_throttle_message, is_significant_throttle, render_video_tile,
@@ -397,7 +397,8 @@ pub fn render_stage(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.leave_room(window, cx);
                         })),
-                ),
+                )
+                .when_some(render_update_button(app, cx), ParentElement::child),
         );
 
     let active_warning = app.active_warning();

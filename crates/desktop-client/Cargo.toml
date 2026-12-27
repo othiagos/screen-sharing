@@ -25,6 +25,8 @@ parking_lot = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }
+reqwest = { workspace = true }
+semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -88,10 +90,13 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.58"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10"
 ashpd = { version = "0.14", default-features = false, features = ["screencast", "async-io"] }
+flate2 = "1"
+tar = "0.4"
 
 [dev-dependencies]
 sfu-server = { workspace = true }

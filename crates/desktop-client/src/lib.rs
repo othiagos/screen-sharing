@@ -11,3 +11,4 @@ pub mod install;
 pub mod media;
 pub mod net;
 pub mod ui;
+pub mod updater;

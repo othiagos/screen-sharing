@@ -141,3 +141,14 @@ warnings:
   throttle_network: "Calidad ajustada temporalmente por la conexión"
   throttle_viewer: "Calidad ajustada para la conexión de quienes ven"
   throttle_cpu: "Calidad ajustada para mantener el rendimiento del equipo"
+
+update:
+  ready_tooltip: "Actualización v%{version} lista — haz clic para reiniciar"
+  applying_tooltip: "Instalando actualización..."
+  confirm_title: "Actualizar a v%{version}"
+  confirm_body_room: "Screen Share se reiniciará para instalar la v%{version}. Te desconectarás de la sala actual."
+  confirm_body_broadcast: "Screen Share se reiniciará para instalar la v%{version}. Tu transmisión en vivo se detendrá y te desconectarás de la sala."
+  confirm_cancel: "Después"
+  confirm_restart: "Actualizar y Reiniciar"
+  fallback_opened: "No se pudo instalar automáticamente. Se abrió la página de la versión para que instales la v%{version}."
+  failed_banner: "No se pudo aplicar la actualización automáticamente. Inténtalo de nuevo o descarga la v%{version} manualmente."

@@ -11,12 +11,18 @@ use crate::ui::lobby::{LobbyEntities, TofuPromptState, render_lobby};
 use crate::ui::picker_modal::{PickerModalEvent, PickerModalState, open_picker_dialog};
 use crate::ui::stage::render_stage;
 use crate::ui::video_surface::{VideoSlot, VideoTileKey};
+use crate::updater::{
+    ApplyOutcome, STARTUP_CHECK_DELAY, StagedUpdate, apply_staged_update,
+    check_and_stage_update_default,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme, Disableable as _, Theme, ThemeMode, WindowExt as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage, Styled,
-    Subscription, Window, div,
+    Subscription, Window, div, px,
 };
 use rust_i18n::t;
 use shared_protocol::{ControlErrorCode, PeerId, PeerInfo, StreamConfig};
@@ -181,9 +187,34 @@ pub struct AppView {
     pub(crate) rtt_ms: Option<u32>,
     pub(crate) broadcast_stats: Option<BroadcastStats>,
     picker_state: Option<(Entity<PickerModalState>, Subscription)>,
+    pub(crate) ready_update: Option<StagedUpdate>,
+    pub(crate) is_applying_update: bool,
     connect_generation: u64,
     pump_active: bool,
     focus_handle: FocusHandle,
+}
+
+pub(crate) fn render_update_button(app: &AppView, cx: &mut Context<AppView>) -> Option<Button> {
+    let staged = app.ready_update.as_ref()?;
+    let version = staged.version.to_string();
+    let tooltip = if app.is_applying_update {
+        t!("update.applying_tooltip").into_owned()
+    } else {
+        t!("update.ready_tooltip", version = version.as_str()).into_owned()
+    };
+
+    Some(
+        Button::new("btn-update-ready")
+            .success()
+            .compact()
+            .icon(gpui_kit::assets::IconName::Download)
+            .tooltip(tooltip.clone())
+            .accessibility_label(tooltip)
+            .disabled(app.is_applying_update)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.on_update_button_click(window, cx);
+            })),
+    )
 }
 
 impl AppView {
@@ -205,7 +236,7 @@ impl AppView {
             notify_flag.store(true, Ordering::Release);
         }));
 
-        Self {
+        let view = Self {
             tokio_rt,
             config,
             screen: AppScreen::Lobby,
@@ -249,10 +280,188 @@ impl AppView {
             rtt_ms: None,
             broadcast_stats: None,
             picker_state: None,
+            ready_update: None,
+            is_applying_update: false,
             connect_generation: 0,
             pump_active: false,
             focus_handle: cx.focus_handle(),
+        };
+        view.spawn_startup_update_check(cx);
+        view
+    }
+
+    fn spawn_startup_update_check(&self, cx: &mut Context<Self>) {
+        let rt = Arc::clone(&self.tokio_rt);
+        let check_task = rt.spawn(async move {
+            tokio::time::sleep(STARTUP_CHECK_DELAY).await;
+            check_and_stage_update_default().await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = check_task.await;
+            match outcome {
+                Ok(Ok(Some(staged))) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.ready_update = Some(staged);
+                        cx.notify();
+                    });
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!("Background update check/staging failed: {err}");
+                }
+                Err(join_err) => {
+                    tracing::warn!("Background update task join error: {join_err}");
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_update_button_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_applying_update {
+            return;
         }
+        let Some(staged) = self.ready_update.clone() else {
+            return;
+        };
+
+        if self.screen == AppScreen::Lobby {
+            self.begin_apply_update(cx);
+            return;
+        }
+
+        let version = staged.version.to_string();
+        let title = t!("update.confirm_title", version = version.as_str()).into_owned();
+        let body = if self.local_broadcast.is_some() {
+            t!("update.confirm_body_broadcast", version = version.as_str()).into_owned()
+        } else {
+            t!("update.confirm_body_room", version = version.as_str()).into_owned()
+        };
+        let app_handle = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let handle = app_handle.clone();
+            dialog
+                .title(title.clone())
+                .width(px(460.))
+                .centered()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(body.clone()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("update-dialog-cancel")
+                                .ghost()
+                                .label(t!("update.confirm_cancel").into_owned())
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("update-dialog-confirm")
+                                .success()
+                                .label(t!("update.confirm_restart").into_owned())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = handle.update(cx, |app, cx| {
+                                        app.begin_apply_update(cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn shutdown_active_session(&mut self) {
+        if let Some(sfu) = self.sfu_client.take() {
+            if let Some(broadcast) = self.local_broadcast.take() {
+                broadcast.stop(&sfu);
+            }
+            sfu.leave_room();
+            sfu.disconnect();
+        } else {
+            self.local_broadcast = None;
+        }
+        self.event_rx = None;
+        self.media_receiver.attach_sfu(None);
+        self.media_receiver.stop_all();
+        self.session_cancel.cancel();
+    }
+
+    fn report_update_notice(&mut self, msg: String, is_error: bool) {
+        if self.screen == AppScreen::Lobby {
+            self.status_message = Some((msg, is_error));
+        } else {
+            self.warning_banner = Some(msg);
+        }
+    }
+
+    fn begin_apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_applying_update {
+            return;
+        }
+        let Some(staged) = self.ready_update.clone() else {
+            return;
+        };
+
+        self.is_applying_update = true;
+        let interactive_elevation = staged.install_kind.requires_interactive_elevation();
+        if !interactive_elevation {
+            self.shutdown_active_session();
+        }
+        cx.notify();
+
+        let version = staged.version.to_string();
+        let rt = Arc::clone(&self.tokio_rt);
+        let apply_task = rt.spawn_blocking(move || apply_staged_update(&staged));
+
+        cx.spawn(async move |this, cx| {
+            let outcome = apply_task.await;
+            let _ = this.update(cx, |app, cx| match outcome {
+                Ok(Ok(ApplyOutcome::QuitToRestart)) => {
+                    if interactive_elevation {
+                        app.shutdown_active_session();
+                    }
+                    cx.quit();
+                }
+                Ok(Ok(ApplyOutcome::CancelledByUser)) => {
+                    app.is_applying_update = false;
+                    cx.notify();
+                }
+                Ok(Ok(ApplyOutcome::OpenedReleasePage { .. })) => {
+                    app.is_applying_update = false;
+                    app.report_update_notice(
+                        t!("update.fallback_opened", version = version.as_str()).into_owned(),
+                        false,
+                    );
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!("Failed applying staged update: {err}");
+                    app.is_applying_update = false;
+                    app.report_update_notice(
+                        t!("update.failed_banner", version = version.as_str()).into_owned(),
+                        true,
+                    );
+                    cx.notify();
+                }
+                Err(join_err) => {
+                    tracing::warn!("Update apply worker join error: {join_err}");
+                    app.is_applying_update = false;
+                    app.report_update_notice(
+                        t!("update.failed_banner", version = version.as_str()).into_owned(),
+                        true,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_theme(&mut self, dark: bool, cx: &mut Context<Self>) {

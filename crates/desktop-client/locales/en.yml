@@ -141,3 +141,14 @@ warnings:
   throttle_network: "Quality temporarily adjusted for your connection"
   throttle_viewer: "Quality adjusted for viewers' connections"
   throttle_cpu: "Quality adjusted to keep your computer smooth"
+
+update:
+  ready_tooltip: "Update v%{version} ready — click to restart"
+  applying_tooltip: "Installing update..."
+  confirm_title: "Update to v%{version}"
+  confirm_body_room: "Screen Share will restart to install v%{version}. You will be disconnected from the current room."
+  confirm_body_broadcast: "Screen Share will restart to install v%{version}. Your active broadcast will stop and you will be disconnected from the room."
+  confirm_cancel: "Later"
+  confirm_restart: "Update & Restart"
+  fallback_opened: "Could not install automatically. The release page was opened so you can install v%{version}."
+  failed_banner: "Could not apply the update automatically. Please try again or download v%{version} manually."

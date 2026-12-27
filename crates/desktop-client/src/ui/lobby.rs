@@ -1,5 +1,5 @@
 use crate::i18n::AppLocale;
-use crate::ui::app_view::AppView;
+use crate::ui::app_view::{AppView, render_update_button};
 use gpui_kit::component::accordion::Accordion;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -422,12 +422,18 @@ pub fn render_lobby(
             )
     };
 
+    let update_btn = render_update_button(app, cx);
+
     div()
+        .relative()
         .size_full()
         .bg(bg)
         .flex()
         .items_center()
         .justify_center()
         .p_6()
+        .when_some(update_btn, |el, btn| {
+            el.child(div().absolute().top(px(14.)).right(px(16.)).child(btn))
+        })
         .child(center_card)
 }

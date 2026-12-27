@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Screen Share
+GenericName=Screen Sharing
+GenericName[pt_BR]=Compartilhamento de Tela
+GenericName[es]=Compartir Pantalla
+Comment=Low-latency native screen sharing over QUIC
+Comment[pt_BR]=Compartilhamento de tela nativo de baixa latência via QUIC
+Comment[es]=Compartir pantalla nativo de baja latencia por QUIC
+Keywords=screen;share;stream;cast;quic;tela;compartilhar;transmissao;pantalla;
+Exec=screen-share
+TryExec=screen-share
+Icon=com.screenshare.client
+Terminal=false
+Categories=Network;VideoConference;
+StartupNotify=true
+StartupWMClass=com.screenshare.client
