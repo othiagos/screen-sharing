@@ -3,7 +3,9 @@
 ## Highlights
 
 - **Centralized Low-Latency SFU (`sfu-server` via `quinn`):** Dedicated unidirectional QUIC streams per video frame eliminate TCP head-of-line blocking, while unreliable UDP datagrams (with automatic stream fallback) deliver low-latency 20ms Opus audio.
-- **Native Hardware-Accelerated UI (`gpui-kit`):** Zero WebView/Electron overhead — light/dark native interface with direct GPU `RenderImage` BGRA presentation, per-peer 0–200% audio mixer sliders, Grid/Focus/Fullscreen views, live preview Capture Picker, and on-demand technical overlay (**Details** / `Ctrl+Shift+S`).
+- **Room Voice Chat & Per-Peer Audio Controls:** Independent real-time **Opus VOIP** voice chat (48 kHz mono with FEC), pure-Rust **RNNoise** (`nnnoiseless`) noise suppression + 80 Hz high-pass filter, **Voice Activity Detection** and window-focused **Push-to-Talk**, live microphone test meter, native PipeWire device discovery (human-readable labels, hiding unplugged ports on Linux) and WASAPI on Windows, mute/deafen shortcuts (`Ctrl+Shift+M` / `Ctrl+Shift+D`), and separate **Voice** vs. **Stream** volume sliders (`0–200%`) and mute controls per participant with SFU-side bandwidth savings.
+- **Native Hardware-Accelerated UI (`gpui-kit`):** Zero WebView/Electron overhead — light/dark native interface with direct GPU `RenderImage` BGRA presentation, Grid/Focus/Fullscreen views, live preview Capture Picker, and on-demand technical overlay (**Details** / `Ctrl+Shift+S`).
+- **Automatic Background Updates:** Silent startup check against published GitHub Releases with mandatory `SHA-256` verification (`SHA256SUMS.txt`), discreet top-right update button, native one-click restart & upgrade on Windows (Inno Setup and portable `.zip`) and Linux (user-space binary and `.deb`/`.rpm` via `pkexec`), plus `SCREEN_SHARE_DISABLE_AUTO_UPDATE=1` opt-out.
 - **Multilingual (`i18n`):** Built-in support for **English** (default), **Español**, and **Português (BR)** with automatic OS language detection on first launch and instant switching in the Lobby.
 - **Sharp Text 4:4:4 Mode & Automatic VBR:**
   - **Sharp Text (`5 FPS`):** Dedicated 64×64 dirty-tile 4:4:4 codec (`SolidRgb` + lossless `QoiRgb` + YUV 4:4:4 JPEG fallback) for crystal-clear code, spreadsheets, and documents without 4:2:0 color bleed.
@@ -12,8 +14,8 @@
   - **Windows 10/11:** `Windows.Graphics.Capture` (`CreateFreeThreaded` + HWND validation), DXGI Desktop Duplication with idle frame deduplication, and WASAPI per-application / system loopback audio.
   - **Linux (Wayland & X11):** XDG Desktop Portal ScreenCast (`ashpd`) + PipeWire video on Wayland, `xcap` on X11, SIMD bilinear scaling (`fast_image_resize`), and PipeWire per-application / system audio capture.
 - **TLS 1.3 + TOFU Security:** Self-signed servers prompt for server identity confirmation (**Trust-On-First-Use** SHA-256 verification code) and warn immediately if the identity changes. Supports `SFU_TLS_CERT`/`SFU_TLS_KEY` PEM files, optional `SFU_AUTH_TOKEN`, and per-room passwords.
-- **Audio Resilience:** 40ms per-peer jitter buffer with Opus Packet Loss Concealment (PLC), automatic drift trimming, and soft-clipped mixing.
-
+- **Audio Resilience:** 40ms per-peer jitter buffer with Opus Packet Loss Concealment (PLC), automatic output stream recovery on device errors or default output changes, drift trimming, and soft-clipped mixing.
+a
 ## Installing (Pre-built Releases)
 
 Download the latest release from **GitHub Releases** so you can launch **Screen Share** directly from your OS search/application menu:
@@ -97,6 +99,7 @@ Binaries are written to `target/release/sfu-server` and `target/release/screen-s
    - Enter the server address (`example.com:4433`), your name, and (if required by the server) the access key under **Advanced options**.
    - Confirm the server identity prompt on first connection.
    - Click **Create New Room** or enter an 8-character room code (e.g. `a1b2c3d4`) and click **Join Room**.
+   - Use the **Voice & Audio Settings** gear icon (in the Lobby or Stage sidebar) to pick your microphone and output device, test mic levels, toggle `RNNoise` noise suppression, or switch between Voice Activity Detection and Push-to-Talk.
    - Click **Share Screen** to pick a Monitor, Window, or System Screen, preview it live, choose resolution (`720p` / `1080p` / `1440p` / `Original`), mode (`Sharp Text` / `15` / `30` / `60 FPS`), and audio (`No audio` / `Computer audio` / `This app only`).
 
 ## Docker Deployment (`sfu-server`)

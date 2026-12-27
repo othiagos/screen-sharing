@@ -2,7 +2,7 @@
 ; Supports per-user installation (%LOCALAPPDATA%, no UAC) or all-users installation (Program Files, UAC).
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef OutputBaseFilename
   #define OutputBaseFilename "screen-share-setup-dev-windows-x64"
