@@ -14,6 +14,32 @@
 - **TLS 1.3 + TOFU Security:** Self-signed servers prompt for server identity confirmation (**Trust-On-First-Use** SHA-256 verification code) and warn immediately if the identity changes. Supports `SFU_TLS_CERT`/`SFU_TLS_KEY` PEM files, optional `SFU_AUTH_TOKEN`, and per-room passwords.
 - **Audio Resilience:** 40ms per-peer jitter buffer with Opus Packet Loss Concealment (PLC), automatic drift trimming, and soft-clipped mixing.
 
+## Installing (Pre-built Releases)
+
+Download the latest release from **GitHub Releases** so you can launch **Screen Share** directly from your OS search/application menu:
+
+### Windows 10/11 (x64)
+- **Installer (recommended):** run `screen-share-setup-<version>-windows-x64.exe` (supports English, Português (BR), and Español; lets you choose **Install for me only** without admin rights or **Install for all users**). Adds **Screen Share** to the Start Menu and **Settings → Apps** for clean uninstalls while preserving saved settings during upgrades.
+  - *Note:* until the installer is digitally code-signed, Windows Defender SmartScreen may show an *"Unknown publisher"* warning — click **More info → Run anyway** after verifying `SHA256SUMS.txt`.
+- **Portable archive:** extract `screen-share-client-<version>-windows-x64.zip` and run `screen-share.exe`.
+
+### Linux (x64)
+- **Ubuntu / Debian / Mint / Pop!_OS (`.deb`):**
+  ```bash
+  sudo apt install ./screen-share-<version>-linux-x64.deb
+  ```
+- **Fedora / openSUSE / RHEL (`.rpm`):**
+  ```bash
+  sudo dnf install ./screen-share-<version>-linux-x64.rpm
+  ```
+- **Any Linux distro without `sudo` (portable `.tar.gz` or built from source):**
+  ```bash
+  tar -xzf screen-share-client-<version>-linux-x64.tar.gz
+  ./install.sh          # installs ~/.local/bin/screen-share + .desktop launcher + icons
+  ./uninstall.sh        # removes integration (pass --purge-config to also delete config.json)
+  ```
+  You can also run the built binary directly with `./screen-share --install` or `screen-share --uninstall` (optional `--prefix <DIR>` and `--purge-config`).
+
 ## Prerequisites (Building from Source)
 
 Requires **Rust 1.88+** (Rust Edition 2024).
@@ -49,7 +75,7 @@ Always compile with `--release` so SIMD scaling and video/audio encoding run at 
 cargo build --release -p sfu-server -p desktop-client
 ```
 
-Binaries are written to `target/release/sfu-server` and `target/release/desktop-client` (`.exe` on Windows).
+Binaries are written to `target/release/sfu-server` and `target/release/screen-share` (`.exe` on Windows). On Linux, you can register the compiled client in your system launcher with `target/release/screen-share --install`.
 
 ## Running
 

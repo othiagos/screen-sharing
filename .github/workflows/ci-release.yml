@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential cmake pkg-config libclang-dev nasm \
+            build-essential cmake pkg-config libclang-dev nasm desktop-file-utils \
             libpipewire-0.3-dev libspa-0.2-dev libasound2-dev \
             libxcb1-dev libxrandr-dev libdbus-1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
@@ -33,6 +33,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+
+      - name: Install Linux packaging tools (cargo-deb, cargo-generate-rpm)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -54,7 +59,7 @@ jobs:
       - name: Build Linux Release Executables
         run: cargo build --release -p desktop-client -p sfu-server
 
-      - name: Package Linux Release Archives
+      - name: Package Linux Installers and Portable Archives
         shell: bash
         run: |
           set -euo pipefail
@@ -64,16 +69,32 @@ jobs:
             TAG_NAME="dev"
           fi
           mkdir -p dist/stage-client dist/stage-sfu
-          cp target/release/desktop-client LICENSE dist/stage-client/
+
+          # Validate FreeDesktop desktop entry
+          desktop-file-validate packaging/linux/com.screenshare.client.desktop
+
+          # Native .deb and .rpm packages
+          cargo deb -p desktop-client --no-build --output "dist/screen-share-${TAG_NAME}-linux-x64.deb"
+          dpkg-deb --info "dist/screen-share-${TAG_NAME}-linux-x64.deb"
+          dpkg-deb --contents "dist/screen-share-${TAG_NAME}-linux-x64.deb"
+
+          cargo generate-rpm -p crates/desktop-client -o "dist/screen-share-${TAG_NAME}-linux-x64.rpm"
+
+          # Portable .tar.gz archives (client includes install.sh / uninstall.sh)
+          cp target/release/screen-share packaging/linux/install.sh packaging/linux/uninstall.sh LICENSE dist/stage-client/
+          chmod +x dist/stage-client/screen-share dist/stage-client/install.sh dist/stage-client/uninstall.sh
           cp target/release/sfu-server LICENSE dist/stage-sfu/
-          tar -czf "dist/screen-share-client-${TAG_NAME}-linux-x64.tar.gz" -C dist/stage-client desktop-client LICENSE
+          tar -czf "dist/screen-share-client-${TAG_NAME}-linux-x64.tar.gz" -C dist/stage-client screen-share install.sh uninstall.sh LICENSE
           tar -czf "dist/screen-share-sfu-${TAG_NAME}-linux-x64.tar.gz" -C dist/stage-sfu sfu-server LICENSE
 
       - name: Upload Linux Release Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-x64
-          path: dist/screen-share-*.tar.gz
+          path: |
+            dist/screen-share-*.tar.gz
+            dist/screen-share-*.deb
+            dist/screen-share-*.rpm
 
   build-windows:
     name: Windows (Test & Build x64)
@@ -108,17 +129,37 @@ jobs:
       - name: Build Windows Release Executables
         run: cargo build --release -p desktop-client -p sfu-server
 
-      - name: Package Windows Release Archives
+      - name: Package Windows Installer and Portable Archives
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           if ($env:GITHUB_REF -like "refs/tags/*") {
             $tagName = $env:GITHUB_REF_NAME
+            $appVersion = $tagName.TrimStart('v')
           } else {
             $tagName = "dev"
+            $appVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           }
           New-Item -ItemType Directory -Force -Path dist/stage-client, dist/stage-sfu | Out-Null
-          Copy-Item target/release/desktop-client.exe, LICENSE dist/stage-client/
+
+          # Compile Inno Setup 6 installer (.exe)
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            } else {
+              choco install innosetup -y
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          & $iscc "/DAppVersion=$appVersion" "/DOutputBaseFilename=screen-share-setup-$tagName-windows-x64" packaging/windows/screen-share.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          # Portable .zip archives
+          Copy-Item target/release/screen-share.exe, LICENSE dist/stage-client/
           Copy-Item target/release/sfu-server.exe, LICENSE dist/stage-sfu/
           Compress-Archive -Path dist/stage-client/* -DestinationPath "dist/screen-share-client-$tagName-windows-x64.zip" -Force
           Compress-Archive -Path dist/stage-sfu/* -DestinationPath "dist/screen-share-sfu-$tagName-windows-x64.zip" -Force
@@ -127,7 +168,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
-          path: dist/screen-share-*.zip
+          path: |
+            dist/screen-share-*.zip
+            dist/screen-share-*.exe
 
   release:
     name: Create GitHub Draft Release

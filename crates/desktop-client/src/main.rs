@@ -5,7 +5,12 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use desktop_client::{config::AppConfig, ui::AppView};
+use desktop_client::config::AppConfig;
+use desktop_client::install::{
+    APP_ID, CliAction, cli_help_text, cli_version_text, install_current_user, parse_cli_args,
+    uninstall_current_user,
+};
+use desktop_client::ui::AppView;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use tracing_subscriber::EnvFilter;
@@ -17,7 +22,89 @@ fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
         .map(|img| Arc::new(img.into_rgba8()))
 }
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_for_cli() {
+    // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` safely attaches stdout/stderr to the invoking
+    // console (if any) when CLI flags are passed under `windows_subsystem = "windows"`.
+    unsafe {
+        let _ = windows::Win32::System::Console::AttachConsole(
+            windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console_for_cli() {}
+
+fn handle_cli_action(action: CliAction) -> Result<bool> {
+    match action {
+        CliAction::RunGui => Ok(false),
+        CliAction::PrintHelp => {
+            attach_parent_console_for_cli();
+            println!("{}", cli_help_text());
+            Ok(true)
+        }
+        CliAction::PrintVersion => {
+            attach_parent_console_for_cli();
+            println!("{}", cli_version_text());
+            Ok(true)
+        }
+        CliAction::Install { prefix } => {
+            attach_parent_console_for_cli();
+            let report = install_current_user(prefix.as_deref())?;
+            println!("Installed Screen Share successfully:");
+            println!("  Executable : {}", report.binary_path.display());
+            println!("  Launcher   : {}", report.desktop_entry_path.display());
+            println!("You can now launch Screen Share from your system application menu.");
+            if !report.bin_dir_in_path
+                && let Some(bin_dir) = report.binary_path.parent()
+            {
+                println!(
+                    "Note: '{}' is not in your shell PATH (the desktop menu shortcut still works immediately).",
+                    bin_dir.display()
+                );
+            }
+            Ok(true)
+        }
+        CliAction::Uninstall {
+            prefix,
+            purge_config,
+        } => {
+            attach_parent_console_for_cli();
+            let report = uninstall_current_user(prefix.as_deref(), purge_config)?;
+            if report.removed_files.is_empty() {
+                println!("Screen Share is not currently installed in this prefix.");
+            } else {
+                println!("Removed Screen Share desktop integration:");
+                for file in &report.removed_files {
+                    println!("  Removed : {}", file.display());
+                }
+            }
+            if report.config_purged {
+                println!("Saved configuration removed.");
+            } else if report.config_path.exists() {
+                println!(
+                    "Saved configuration preserved at '{}' (pass --purge-config to remove it).",
+                    report.config_path.display()
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    let action = match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(action) => action,
+        Err(err) => {
+            attach_parent_console_for_cli();
+            return Err(err.into());
+        }
+    };
+    if handle_cli_action(action)? {
+        return Ok(());
+    }
+
     #[cfg(target_os = "windows")]
     // SAFETY: Setting per-monitor DPI awareness before any Win32 window is created is a safe
     // process-wide Win32 API call that takes a predefined constant handle.
@@ -61,7 +148,7 @@ fn main() -> Result<()> {
             let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some("com.screenshare.client".to_string()),
+                app_id: Some(APP_ID.to_string()),
                 icon: load_window_icon(),
                 ..Default::default()
             };
