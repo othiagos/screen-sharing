@@ -9,9 +9,13 @@ use zune_jpeg::JpegDecoder;
 
 use crate::media::traits::{MediaError, RawVideoFrame, VideoEncoder};
 
+/// Tile edge length in pixels for the 4:4:4 dirty-tile grid.
 pub const TILE_SIZE: usize = 64;
+/// Number of frames between periodic full-frame keyframes in 4:4:4 mode.
 pub const TILE444_KEYFRAME_INTERVAL: u64 = 12;
+/// Default JPEG 4:4:4 quality used for photo-like tiles.
 pub const DEFAULT_JPEG_444_QUALITY: u8 = 94;
+/// Minimum JPEG 4:4:4 quality allowed under tight bitrate budgets.
 pub const MIN_JPEG_444_QUALITY: u8 = 82;
 
 const T444_MAGIC: [u8; 4] = *b"T444";
@@ -52,6 +56,8 @@ struct TileRect {
 }
 
 impl Tile444VideoEncoder {
+    /// Creates a new 4:4:4 dirty-tile encoder for Sharp Text mode.
+    #[must_use]
     pub fn new(initial_bps: u32, max_bps: u32) -> Self {
         let nominal_max = max_bps.max(initial_bps).max(600_000);
         Self {
@@ -68,6 +74,8 @@ impl Tile444VideoEncoder {
         }
     }
 
+    /// Returns the active YUV 4:4:4 JPEG fallback quality (`82..=94`).
+    #[must_use]
     pub fn jpeg_quality(&self) -> u8 {
         self.jpeg_quality
     }
@@ -167,8 +175,8 @@ impl VideoEncoder for Tile444VideoEncoder {
         }
         let src = &src[..expected_len];
 
-        let dims_changed =
-            self.prev_dims != Some((frame.width, frame.height)) || self.prev_is_bgra != frame.is_bgra;
+        let dims_changed = self.prev_dims != Some((frame.width, frame.height))
+            || self.prev_is_bgra != frame.is_bgra;
         let is_keyframe = dims_changed
             || self.force_next_keyframe
             || self.frame_count.is_multiple_of(TILE444_KEYFRAME_INTERVAL);
@@ -220,13 +228,11 @@ impl VideoEncoder for Tile444VideoEncoder {
                 }
 
                 let rgb_slice = &self.tile_rgb_scratch[..rgb_len];
-                let qoi_len = qoi::encode_to_buf(
-                    &mut self.qoi_scratch,
-                    rgb_slice,
-                    tw as u32,
-                    th as u32,
-                )
-                .map_err(|e| MediaError::Codec(format!("Tile444 QOI encode failed: {e}")))?;
+                let qoi_len =
+                    qoi::encode_to_buf(&mut self.qoi_scratch, rgb_slice, tw as u32, th as u32)
+                        .map_err(|e| {
+                            MediaError::Codec(format!("Tile444 QOI encode failed: {e}"))
+                        })?;
 
                 // Keep 100% lossless QOI for text/UI/code tiles (<= 50% of raw RGB).
                 let lossless_limit = rgb_len / 2;
@@ -322,6 +328,8 @@ impl Default for Tile444VideoDecoder {
 }
 
 impl Tile444VideoDecoder {
+    /// Creates an empty persistent-canvas `Tile444` decoder.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             canvas_bgra: Vec::new(),
@@ -336,8 +344,11 @@ impl Tile444VideoDecoder {
     /// Decodes a `T444` packet into the persistent BGRA canvas.
     ///
     /// Returns `Ok(None)` for unchanged static deltas (`tile_count == 0`) to avoid redundant
-    /// GPU texture uploads. Returns `Err` on delta-before-keyframe or malformed payload so the
-    /// receiver automatically requests a fresh keyframe.
+    /// GPU texture uploads.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] on delta-before-keyframe or malformed/truncated payloads so
+    /// the receiver automatically requests a fresh keyframe.
     pub fn decode_frame_bgra(
         &mut self,
         payload: &[u8],
@@ -349,7 +360,9 @@ impl Tile444VideoDecoder {
             )));
         }
         if payload[0..4] != T444_MAGIC {
-            return Err(MediaError::Codec("Invalid Tile444 magic header".to_string()));
+            return Err(MediaError::Codec(
+                "Invalid Tile444 magic header".to_string(),
+            ));
         }
 
         let is_keyframe = (payload[4] & FRAME_FLAG_KEYFRAME) != 0;
@@ -395,10 +408,15 @@ impl Tile444VideoDecoder {
 
         for _ in 0..tile_count {
             if cursor + TILE_RECORD_HEADER_LEN > payload.len() {
-                return Err(MediaError::Codec("Truncated Tile444 tile record header".to_string()));
+                return Err(MediaError::Codec(
+                    "Truncated Tile444 tile record header".to_string(),
+                ));
             }
             let tx = usize::from(u16::from_le_bytes([payload[cursor], payload[cursor + 1]]));
-            let ty = usize::from(u16::from_le_bytes([payload[cursor + 2], payload[cursor + 3]]));
+            let ty = usize::from(u16::from_le_bytes([
+                payload[cursor + 2],
+                payload[cursor + 3],
+            ]));
             let encoding = payload[cursor + 4];
             let data_len = u32::from_le_bytes([
                 payload[cursor + 6],
@@ -413,8 +431,13 @@ impl Tile444VideoDecoder {
                     "Tile444 coordinates ({tx},{ty}) out of bounds ({cols}x{rows})"
                 )));
             }
-            if cursor.checked_add(data_len).is_none_or(|end| end > payload.len()) {
-                return Err(MediaError::Codec("Truncated Tile444 tile payload".to_string()));
+            if cursor
+                .checked_add(data_len)
+                .is_none_or(|end| end > payload.len())
+            {
+                return Err(MediaError::Codec(
+                    "Truncated Tile444 tile payload".to_string(),
+                ));
             }
             let data = &payload[cursor..cursor + data_len];
             cursor += data_len;
@@ -471,9 +494,9 @@ impl Tile444VideoDecoder {
                     let options =
                         DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
                     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
-                    decoder
-                        .decode_headers()
-                        .map_err(|e| MediaError::Codec(format!("Tile444 JPEG header error: {e}")))?;
+                    decoder.decode_headers().map_err(|e| {
+                        MediaError::Codec(format!("Tile444 JPEG header error: {e}"))
+                    })?;
                     let info = decoder.info().ok_or_else(|| {
                         MediaError::Codec("Tile444 JPEG missing image info".to_string())
                     })?;
@@ -486,7 +509,9 @@ impl Tile444VideoDecoder {
                     let bgra_len = tw * th * 4;
                     decoder
                         .decode_into(&mut self.jpeg_bgra_scratch[..bgra_len])
-                        .map_err(|e| MediaError::Codec(format!("Tile444 JPEG decode error: {e}")))?;
+                        .map_err(|e| {
+                            MediaError::Codec(format!("Tile444 JPEG decode error: {e}"))
+                        })?;
                     let row_bytes = tw * 4;
                     for row in 0..th {
                         let s_off = row * row_bytes;
@@ -562,21 +587,23 @@ mod tests {
 
     /// Generates high-entropy photographic noise + smooth colorful gradients to exercise YUV 4:4:4 JPEG fallback.
     fn generate_photo_frame(width: u32, height: u32) -> Vec<u8> {
-        let w = width as usize;
-        let h = height as usize;
-        let mut bgra = vec![0u8; w * h * 4];
+        let width_px = width as usize;
+        let height_px = height as usize;
+        let mut bgra = vec![0u8; width_px * height_px * 4];
         let mut state: u32 = 0x1234_5678;
-        for y in 0..h {
-            for x in 0..w {
+        for row in 0..height_px {
+            for col in 0..width_px {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let noise = ((state >> 24) as i32) - 128;
-                let r = (((x * 255) / w.max(1)) as i32 + (noise / 3)).clamp(0, 255) as u8;
-                let g = (((y * 255) / h.max(1)) as i32 + (noise / 4)).clamp(0, 255) as u8;
-                let b = ((((x ^ y) * 3) & 0xFF) as i32 + (noise / 3)).clamp(0, 255) as u8;
-                let off = (y * w + x) * 4;
-                bgra[off] = b;
-                bgra[off + 1] = g;
-                bgra[off + 2] = r;
+                let red =
+                    (((col * 255) / width_px.max(1)) as i32 + (noise / 3)).clamp(0, 255) as u8;
+                let green =
+                    (((row * 255) / height_px.max(1)) as i32 + (noise / 4)).clamp(0, 255) as u8;
+                let blue = ((((col ^ row) * 3) & 0xFF) as i32 + (noise / 3)).clamp(0, 255) as u8;
+                let off = (row * width_px + col) * 4;
+                bgra[off] = blue;
+                bgra[off + 1] = green;
+                bgra[off + 2] = red;
                 bgra[off + 3] = 255;
             }
         }
@@ -617,21 +644,29 @@ mod tests {
         let mut dec = Tile444VideoDecoder::new();
         let mut payload = BytesMut::new();
 
-        let is_kf = enc.encode_frame_into(&frame, &mut payload).expect("encode text kf");
+        let is_kf = enc
+            .encode_frame_into(&frame, &mut payload)
+            .expect("encode text kf");
         assert!(is_kf);
         assert_eq!(enc.codec_flag(), VIDEO_FLAG_TILE_444);
 
         let (solid, qoi_tiles, jpeg_tiles) = count_tile_encodings(&payload);
         assert!(solid > 0, "Expected solid background tiles");
         assert!(qoi_tiles > 0, "Expected QOI lossless text tiles");
-        assert_eq!(jpeg_tiles, 0, "Pure text/IDE screen should remain 100% lossless");
+        assert_eq!(
+            jpeg_tiles, 0,
+            "Pure text/IDE screen should remain 100% lossless"
+        );
 
         let (dw, dh, decoded) = dec
             .decode_frame_bgra(&payload)
             .expect("decode text kf")
             .expect("frame output");
         assert_eq!((dw, dh), (w, h));
-        assert_eq!(decoded, bgra, "Text/IDE tiles must decode bit-for-bit identical");
+        assert_eq!(
+            decoded, bgra,
+            "Text/IDE tiles must decode bit-for-bit identical"
+        );
     }
 
     #[test]
@@ -645,10 +680,15 @@ mod tests {
         assert_eq!(enc.jpeg_quality(), DEFAULT_JPEG_444_QUALITY);
 
         let mut payload = BytesMut::new();
-        let is_kf = enc.encode_frame_into(&frame, &mut payload).expect("encode photo");
+        let is_kf = enc
+            .encode_frame_into(&frame, &mut payload)
+            .expect("encode photo");
         assert!(is_kf);
         let (_, _, jpeg_tiles) = count_tile_encodings(&payload);
-        assert!(jpeg_tiles > 0, "High-entropy photo tiles should use Jpeg444 fallback");
+        assert!(
+            jpeg_tiles > 0,
+            "High-entropy photo tiles should use Jpeg444 fallback"
+        );
 
         let mut dec = Tile444VideoDecoder::new();
         let (_, _, decoded) = dec
@@ -664,13 +704,16 @@ mod tests {
             .iter()
             .zip(dec_px.iter())
             .map(|(a, b)| {
-                (i32::from(a[0]) - i32::from(b[0])).unsigned_abs() as u64
-                    + (i32::from(a[1]) - i32::from(b[1])).unsigned_abs() as u64
-                    + (i32::from(a[2]) - i32::from(b[2])).unsigned_abs() as u64
+                u64::from((i32::from(a[0]) - i32::from(b[0])).unsigned_abs())
+                    + u64::from((i32::from(a[1]) - i32::from(b[1])).unsigned_abs())
+                    + u64::from((i32::from(a[2]) - i32::from(b[2])).unsigned_abs())
             })
             .sum();
-        let mae = total_err as f64 / ((w * h * 3) as f64);
-        assert!(mae < 8.0, "Expected near-lossless YUV 4:4:4 MAE < 8.0, got {mae:.2}");
+        let mae = total_err as f64 / f64::from(w * h * 3);
+        assert!(
+            mae < 8.0,
+            "Expected near-lossless YUV 4:4:4 MAE < 8.0, got {mae:.2}"
+        );
 
         // Congestion scales JPEG 4:4:4 quality smoothly between 94 and 82, never below 82
         enc.set_bitrate(1_533_000, 1_800_000).unwrap();
@@ -763,11 +806,15 @@ mod tests {
         let mut fresh_dec = Tile444VideoDecoder::new();
         assert!(fresh_dec.decode_frame_bgra(&buf).is_err());
         assert!(fresh_dec.decode_frame_bgra(b"BAD!").is_err());
-        assert!(fresh_dec.decode_frame_bgra(&buf[..buf.len().saturating_sub(3)]).is_err());
+        assert!(
+            fresh_dec
+                .decode_frame_bgra(&buf[..buf.len().saturating_sub(3)])
+                .is_err()
+        );
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "Manual performance benchmark (run with --release -- --ignored)"]
     fn bench_tile444_1080p() {
         let w = 1920u32;
         let h = 1080u32;
@@ -789,12 +836,12 @@ mod tests {
             let _ = enc.encode_frame_into(&text0, &mut buf).unwrap();
             text_kf_bytes = buf.len();
         }
-        let text_kf_enc_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let text_kf_enc_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
         let t0 = Instant::now();
         for _ in 0..iters {
             let _ = dec.decode_frame_bgra(&buf).unwrap();
         }
-        let text_kf_dec_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let text_kf_dec_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
 
         // 2. Typing delta (small region change)
         let mut delta_bytes = 0usize;
@@ -807,7 +854,7 @@ mod tests {
                 delta_bytes = buf.len();
             }
         }
-        let delta_enc_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let delta_enc_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
 
         // 3. Static delta (0 changed tiles)
         enc.request_keyframe();
@@ -832,12 +879,12 @@ mod tests {
             let _ = enc.encode_frame_into(&photo, &mut buf).unwrap();
             photo_kf_bytes = buf.len();
         }
-        let photo_kf_enc_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters_p as f64;
+        let photo_kf_enc_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters_p);
         let t0 = Instant::now();
         for _ in 0..iters_p {
             let _ = dec.decode_frame_bgra(&buf).unwrap();
         }
-        let photo_kf_dec_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters_p as f64;
+        let photo_kf_dec_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters_p);
 
         println!("=== 1080p Tile444 (Texto Nitido) Benchmark ===");
         println!(

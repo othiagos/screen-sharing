@@ -62,4 +62,28 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 
 ---
 
+## 5. Rust Best Practices (Permanent Standard)
+
+Always follow the repository skill [`.agents/skills/rust-best-practices/SKILL.md`](./.agents/skills/rust-best-practices/SKILL.md) (and its reference chapters in `references/chapter_01.md`..`chapter_09.md`) whenever writing, reviewing, or refactoring Rust code in this workspace.
+
+### Mandatory Rules
+- **Ownership & Borrowing (Ch. 1 & 3):** Prefer `&T`, `&str`, `&[T]`, and `&Path` over owned/cloned parameters. Use `Cow<'_, T>` when ownership is conditional. Derive `Copy` only for small plain data types (≤ 24 bytes) and never alongside `Iterator`. Avoid unnecessary `.clone()` and intermediate `.collect()`. Follow the Rule of Three before extracting helpers (Ch. 1.8).
+- **Imports (Ch. 1.7):** Keep imports grouped cleanly in order: `std` → external crates → workspace crates → `super::` / `crate::`, formatted with `cargo fmt --all` (`rustfmt.toml`, stable Rust).
+- **Clippy & Linting (Ch. 2):** Workspace lints are configured in root `Cargo.toml` and `clippy.toml`. Never silence warnings with `#[allow(...)]`; fix the code or use `#[expect(clippy::..., reason = "...")]` with a concrete justification.
+- **Error Handling (Ch. 4):** Never use `.unwrap()`, `.expect()`, or `panic!()` in production code (allowed only in tests via `clippy.toml`). Use `thiserror` typed error enums in library crates and internal modules; reserve `anyhow` strictly for binary entrypoints (`src/main.rs`) and test helpers. Never match error strings with `.contains(...)` when a typed error enum can be matched exhaustively.
+- **Testing (Ch. 5):** Name new tests descriptively without the `test_` prefix, grouped under `mod <unit_of_work>`, testing one behavior per test with diagnostic messages on assertions. Follow DAMP in tests: share setup/fixtures, keep actions and assertions inline. Add executable doc-tests (`///`) for public library APIs.
+- **Generics, Type State & Pointers (Ch. 6, 7 & 9):** Prefer static dispatch (`impl Trait` / generics) in hot paths; use `dyn Trait` only at runtime polymorphism / mock boundaries. Use type-state or enum state only when it prevents real invalid states without overcomplicating signatures.
+- **Comments, `unsafe` & Docs (Ch. 1 & 8):** Every `unsafe` block and `unsafe impl` MUST have a `// SAFETY:` comment explaining the upheld invariants (`undocumented_unsafe_blocks = "deny"`). Use `//` for *why*, `//!` for crate/module purpose, and `///` for public APIs (`# Errors`, `# Panics`, `# Safety`, `# Examples`). Every `TODO` must reference an issue (`// TODO(#123): ...`). Keep `missing_docs` at `warn` (never `deny`).
+
+### Mandatory Verification Gate
+Before finishing any Rust change, run:
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings --force-warn missing-docs
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings --force-warn missing-docs" cargo doc --workspace --no-deps
+```
+
+---
+
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.

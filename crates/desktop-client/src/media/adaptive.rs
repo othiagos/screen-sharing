@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use shared_protocol::{
-    sanitize_video_fps, vbr_bitrate_range, TargetResolution, ThrottleReason, VbrBitrateRange,
-    MIN_ADAPTIVE_BITRATE_BPS,
+    MIN_ADAPTIVE_BITRATE_BPS, TargetResolution, ThrottleReason, VbrBitrateRange,
+    sanitize_video_fps, vbr_bitrate_range,
 };
 
 use crate::net::QuicPathTelemetry;
@@ -16,24 +16,39 @@ const FPS_CHANGE_COOLDOWN: Duration = Duration::from_millis(3000);
 const FPS_RECOVERY_COOLDOWN: Duration = Duration::from_millis(4000);
 const FLOOR_NETWORK_FPS_SUSTAIN: Duration = Duration::from_millis(2000);
 
+/// Telemetry and SFU feedback inputs consumed by [`AdaptiveBitrateController::step`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AdaptiveInputs {
+    /// Current QUIC uplink transport telemetry.
     pub telemetry: QuicPathTelemetry,
+    /// Optional bitrate ceiling requested by the SFU for slow viewers.
     pub sfu_target_max_bps: Option<u32>,
+    /// Optional FPS ceiling requested by the SFU for slow viewers.
     pub sfu_min_fps_cap: Option<u8>,
+    /// Primary throttle cause reported by the SFU.
     pub sfu_source: ThrottleReason,
+    /// Whether the most recent video packet was accepted into the QUIC send queue.
     pub frame_sent: bool,
 }
 
+/// Output target bitrate, FPS, and throttle status computed by [`AdaptiveBitrateController::step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveDecision {
+    /// New target average bitrate in bits per second.
     pub target_bps: u32,
+    /// New VBR burst ceiling in bits per second.
     pub vbr_max_bps: u32,
+    /// Active resolution/FPS table ceiling in bits per second.
     pub max_bps: u32,
+    /// Effective frame rate cap after any network/viewer fallback.
     pub effective_fps: u8,
+    /// User-configured target frame rate.
     pub configured_fps: u8,
+    /// Current active throttle reason for UI indicators.
     pub reason: ThrottleReason,
+    /// Whether `target_bps` or `vbr_max_bps` changed on this step.
     pub bitrate_changed: bool,
+    /// Whether `effective_fps` changed on this step.
     pub fps_changed: bool,
 }
 
@@ -78,11 +93,9 @@ pub struct AdaptiveBitrateController {
 }
 
 impl AdaptiveBitrateController {
-    pub fn new(
-        resolution: TargetResolution,
-        configured_fps: u8,
-        now: Instant,
-    ) -> Self {
+    /// Creates a new adaptive bitrate controller for the given resolution tier and target FPS.
+    #[must_use]
+    pub fn new(resolution: TargetResolution, configured_fps: u8, now: Instant) -> Self {
         let clamped_fps = sanitize_video_fps(configured_fps);
         let resolution_tier = initial_resolution_tier(resolution);
         let range = vbr_bitrate_range(resolution_tier, clamped_fps);
@@ -118,30 +131,44 @@ impl AdaptiveBitrateController {
         }
     }
 
+    /// Returns the active VBR bitrate table bounds for the current tier and effective FPS.
+    #[must_use]
     pub fn active_range(&self) -> VbrBitrateRange {
         vbr_bitrate_range(self.resolution_tier, self.effective_fps)
     }
 
+    /// Returns the current target bitrate in bits per second.
+    #[must_use]
     pub fn current_bps(&self) -> u32 {
         self.current_bps
     }
 
+    /// Returns the current VBR burst ceiling in bits per second.
+    #[must_use]
     pub fn vbr_max_bps(&self) -> u32 {
         self.last_vbr_max_bps
     }
 
+    /// Returns the active tier maximum bitrate in bits per second.
+    #[must_use]
     pub fn max_bps(&self) -> u32 {
         self.max_bps
     }
 
+    /// Returns the currently active frame rate cap.
+    #[must_use]
     pub fn effective_fps(&self) -> u8 {
         self.effective_fps
     }
 
+    /// Returns the user-configured target frame rate.
+    #[must_use]
     pub fn configured_fps(&self) -> u8 {
         self.configured_fps
     }
 
+    /// Returns the currently active throttle reason.
+    #[must_use]
     pub fn reason(&self) -> ThrottleReason {
         self.active_reason
     }
@@ -179,22 +206,31 @@ impl AdaptiveBitrateController {
         if first_apply && tier_changed {
             self.current_bps = range.initial_bps();
         } else {
-            self.current_bps = self.current_bps.clamp(MIN_ADAPTIVE_BITRATE_BPS, range.max_bps);
+            self.current_bps = self
+                .current_bps
+                .clamp(MIN_ADAPTIVE_BITRATE_BPS, range.max_bps);
         }
         self.last_vbr_max_bps = self.compute_vbr_max_bps(range, range.max_bps);
 
         self.current_bps != prev_bps || self.last_vbr_max_bps != prev_vbr_max
     }
 
+    /// Advances the AIMD controller by one frame/telemetry tick at `now`.
     pub fn step(&mut self, inputs: AdaptiveInputs, now: Instant) -> AdaptiveDecision {
-        let prev_bps = self.current_bps;
+        let prev_bitrate_bps = self.current_bps;
         let prev_vbr_max = self.last_vbr_max_bps;
         let prev_fps = self.effective_fps;
 
         let (sent_delta, lost_delta, cong_delta) = if self.has_prev_counters {
             (
-                inputs.telemetry.sent_packets.saturating_sub(self.last_sent_packets),
-                inputs.telemetry.lost_packets.saturating_sub(self.last_lost_packets),
+                inputs
+                    .telemetry
+                    .sent_packets
+                    .saturating_sub(self.last_sent_packets),
+                inputs
+                    .telemetry
+                    .lost_packets
+                    .saturating_sub(self.last_lost_packets),
                 inputs
                     .telemetry
                     .congestion_events
@@ -268,7 +304,9 @@ impl AdaptiveBitrateController {
             .map(|b| b.max(MIN_ADAPTIVE_BITRATE_BPS));
         let mut effective_cap = sfu_cap.map_or(range.max_bps, |cap| range.max_bps.min(cap));
         let viewer_limiting = sfu_cap.is_some_and(|c| c < range.max_bps)
-            || inputs.sfu_min_fps_cap.is_some_and(|f| f < self.configured_fps);
+            || inputs
+                .sfu_min_fps_cap
+                .is_some_and(|f| f < self.configured_fps);
 
         if network_mild || viewer_limiting {
             self.healthy_since = now;
@@ -278,10 +316,10 @@ impl AdaptiveBitrateController {
         if self.current_bps > effective_cap {
             self.current_bps = effective_cap;
             self.last_decrease_at = Some(now);
-            self.active_reason = if inputs.sfu_source != ThrottleReason::None {
-                inputs.sfu_source
-            } else {
+            self.active_reason = if inputs.sfu_source == ThrottleReason::None {
                 ThrottleReason::Viewer
+            } else {
+                inputs.sfu_source
             };
         }
 
@@ -313,18 +351,19 @@ impl AdaptiveBitrateController {
 
         // 3. Network/SFU FPS fallback ONLY for 60 -> 30 FPS (30/15/5 remain fixed)
         if let Some(sfu_fps) = inputs.sfu_min_fps_cap
-            && sfu_fps < self.effective_fps {
-                let target_tier = self.highest_fps_not_exceeding(sfu_fps);
-                if target_tier < self.effective_fps {
-                    self.effective_fps = target_tier;
-                    self.last_fps_change_at = Some(now);
-                    self.active_reason = ThrottleReason::Viewer;
-                    range = self.active_range();
-                    self.max_bps = range.max_bps;
-                    effective_cap = sfu_cap.map_or(range.max_bps, |cap| range.max_bps.min(cap));
-                    self.current_bps = self.current_bps.min(effective_cap);
-                }
+            && sfu_fps < self.effective_fps
+        {
+            let target_tier = self.highest_fps_not_exceeding(sfu_fps);
+            if target_tier < self.effective_fps {
+                self.effective_fps = target_tier;
+                self.last_fps_change_at = Some(now);
+                self.active_reason = ThrottleReason::Viewer;
+                range = self.active_range();
+                self.max_bps = range.max_bps;
+                effective_cap = sfu_cap.map_or(range.max_bps, |cap| range.max_bps.min(cap));
+                self.current_bps = self.current_bps.min(effective_cap);
             }
+        }
 
         let floor_network_sustained =
             if self.effective_fps > 30 && network_mild && self.current_bps < range.min_bps {
@@ -339,16 +378,17 @@ impl AdaptiveBitrateController {
             && self
                 .last_fps_change_at
                 .is_none_or(|t| now.duration_since(t) >= FPS_CHANGE_COOLDOWN)
-            && let Some(lower_fps) = self.next_lower_fps() {
-                self.effective_fps = lower_fps;
-                self.last_fps_change_at = Some(now);
-                self.congested_at_floor_since = None;
-                self.active_reason = ThrottleReason::Network;
-                range = self.active_range();
-                self.max_bps = range.max_bps;
-                effective_cap = sfu_cap.map_or(range.max_bps, |cap| range.max_bps.min(cap));
-                self.current_bps = self.current_bps.min(effective_cap);
-            }
+            && let Some(lower_fps) = self.next_lower_fps()
+        {
+            self.effective_fps = lower_fps;
+            self.last_fps_change_at = Some(now);
+            self.congested_at_floor_since = None;
+            self.active_reason = ThrottleReason::Network;
+            range = self.active_range();
+            self.max_bps = range.max_bps;
+            effective_cap = sfu_cap.map_or(range.max_bps, |cap| range.max_bps.min(cap));
+            self.current_bps = self.current_bps.min(effective_cap);
+        }
 
         // 4. Probe-up recovery when path is stable (FPS recovery -> probe inside VBR table)
         let stable_enough = now.duration_since(self.healthy_since) >= STABLE_WINDOW_BEFORE_PROBE
@@ -361,29 +401,22 @@ impl AdaptiveBitrateController {
                 let fps_cooldown_ok = self
                     .last_fps_change_at
                     .is_none_or(|t| now.duration_since(t) >= FPS_RECOVERY_COOLDOWN);
-                if fps_cooldown_ok
-                    && let Some(higher_fps) = self.next_higher_fps() {
-                        let higher_range = vbr_bitrate_range(self.resolution_tier, higher_fps);
-                        let allowed_by_sfu_fps =
-                            inputs.sfu_min_fps_cap.is_none_or(|c| higher_fps <= c);
-                        let allowed_by_sfu_bps =
-                            sfu_cap.is_none_or(|c| c >= higher_range.min_bps);
-                        let bitrate_ready = self.current_bps >= (range.max_bps * 85) / 100
-                            || (effective_cap >= range.max_bps
-                                && now.duration_since(self.healthy_since) >= FPS_RECOVERY_COOLDOWN);
-                        if allowed_by_sfu_fps && allowed_by_sfu_bps && bitrate_ready {
-                            self.effective_fps = higher_fps;
-                            self.last_fps_change_at = Some(now);
-                            range = higher_range;
-                            self.max_bps = range.max_bps;
-                            effective_cap =
-                                sfu_cap.map_or(range.max_bps, |cap| range.max_bps.min(cap));
-                            self.current_bps = self
-                                .current_bps
-                                .max(range.min_bps)
-                                .min(effective_cap);
-                        }
+                if fps_cooldown_ok && let Some(higher_fps) = self.next_higher_fps() {
+                    let higher_range = vbr_bitrate_range(self.resolution_tier, higher_fps);
+                    let allowed_by_sfu_fps = inputs.sfu_min_fps_cap.is_none_or(|c| higher_fps <= c);
+                    let allowed_by_sfu_bitrate = sfu_cap.is_none_or(|c| c >= higher_range.min_bps);
+                    let bitrate_ready = self.current_bps >= (range.max_bps * 85) / 100
+                        || (effective_cap >= range.max_bps
+                            && now.duration_since(self.healthy_since) >= FPS_RECOVERY_COOLDOWN);
+                    if allowed_by_sfu_fps && allowed_by_sfu_bitrate && bitrate_ready {
+                        self.effective_fps = higher_fps;
+                        self.last_fps_change_at = Some(now);
+                        range = higher_range;
+                        self.max_bps = range.max_bps;
+                        effective_cap = sfu_cap.map_or(range.max_bps, |cap| range.max_bps.min(cap));
+                        self.current_bps = self.current_bps.max(range.min_bps).min(effective_cap);
                     }
+                }
             }
 
             if self.current_bps < effective_cap
@@ -421,7 +454,7 @@ impl AdaptiveBitrateController {
             effective_fps: self.effective_fps,
             configured_fps: self.configured_fps,
             reason: self.active_reason,
-            bitrate_changed: self.current_bps != prev_bps || vbr_max_bps != prev_vbr_max,
+            bitrate_changed: self.current_bps != prev_bitrate_bps || vbr_max_bps != prev_vbr_max,
             fps_changed: self.effective_fps != prev_fps,
         }
     }

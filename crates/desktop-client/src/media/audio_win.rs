@@ -1,8 +1,10 @@
+//! Windows WASAPI system loopback and per-application process-loopback audio capture.
+
 #![cfg(target_os = "windows")]
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::ptr::null_mut;
+use std::ptr::{from_mut, from_ref, null_mut};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
@@ -11,33 +13,32 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use windows::{
-    core::{implement, IUnknown, Interface, Result as WinResult, GUID, PROPVARIANT},
     Win32::{
         Foundation::{CloseHandle, E_FAIL, HANDLE, S_OK, WAIT_OBJECT_0},
         Media::{
             Audio::{
-                eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
-                IActivateAudioInterfaceCompletionHandler,
+                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
+                IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
                 IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-                IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-                AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+                IMMDeviceEnumerator, MMDeviceEnumerator,
                 PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, eConsole, eRender,
             },
             Multimedia::WAVE_FORMAT_IEEE_FLOAT,
         },
         System::{
             Com::{
-                CoCreateInstance, CoInitializeEx, CoUninitialize,
-                CLSCTX_ALL, COINIT_MULTITHREADED,
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
             },
             Threading::{CreateEventW, WaitForSingleObject},
             Variant::VT_BLOB,
         },
     },
+    core::{GUID, IUnknown, Interface, PROPVARIANT, Result as WinResult, implement},
 };
 
 use crate::media::traits::{AudioCapturer, MediaError, RawAudioFrame};
@@ -56,12 +57,13 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandl
             let op = activate_operation.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
             let mut activate_result = S_OK;
             let mut activated_interface: Option<IUnknown> = None;
+            // SAFETY: `op` is a valid WinRT/COM interface pointer provided by Windows during
+            // activation completion, and both out-parameters point to initialized stack locals.
             unsafe {
                 op.GetActivateResult(&mut activate_result, &mut activated_interface)?;
             }
             activate_result.ok()?;
-            let unknown =
-                activated_interface.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let unknown = activated_interface.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
             unknown.cast::<IAudioClient>()
         })();
 
@@ -75,6 +77,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandl
 pub struct WindowsAudioCapturer;
 
 impl WindowsAudioCapturer {
+    /// Creates a new [`WindowsAudioCapturer`].
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
@@ -126,7 +130,7 @@ fn explicit_48khz_stereo_float_format() -> WAVEFORMATEX {
     let sample_rate = RawAudioFrame::SAMPLE_RATE;
     let bits_per_sample = 32u16;
     let block_align = channels * (bits_per_sample / 8);
-    let avg_bytes_per_sec = sample_rate * (block_align as u32);
+    let avg_bytes_per_sec = sample_rate * u32::from(block_align);
 
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
@@ -162,24 +166,29 @@ fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient, MediaError
     // (`STATUS_HEAP_CORRUPTION` 0xC0000374) and crashes the process!
     // Wrapping in `ManuallyDrop` ensures `PropVariantClear` is never called on stack memory.
     let mut prop_variant = std::mem::ManuallyDrop::new(PROPVARIANT::default());
+    // SAFETY: `PROPVARIANT` on x86_64/arm64 Windows has `vt` at offset 0 (`u16`), `blob.cbSize`
+    // at offset 8 (`u32`), and `blob.pBlobData` at offset 16 (`*mut c_void`). `activation_params`
+    // outlives the `ActivateAudioInterfaceAsync` call and `ManuallyDrop` suppresses `PropVariantClear`.
     unsafe {
-        let raw_vt = (&mut *prop_variant as *mut PROPVARIANT).cast::<u16>();
+        let raw_vt = from_mut(&mut *prop_variant).cast::<u16>();
         *raw_vt = VT_BLOB.0;
-        let blob_size_ptr = (raw_vt as *mut u8).add(8).cast::<u32>();
+        let blob_size_ptr = raw_vt.cast::<u8>().add(8).cast::<u32>();
         *blob_size_ptr = size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
-        let blob_data_ptr = (raw_vt as *mut u8).add(16).cast::<*mut c_void>();
-        *blob_data_ptr = (&mut activation_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast();
+        let blob_data_ptr = raw_vt.cast::<u8>().add(16).cast::<*mut c_void>();
+        *blob_data_ptr = from_mut(&mut activation_params).cast();
     }
 
     let (tx, rx) = std_mpsc::sync_channel(1);
     let handler: IActivateAudioInterfaceCompletionHandler =
         ActivationCompletionHandler { tx }.into();
 
+    // SAFETY: COM is initialized as MTA on this thread; `prop_variant` points to live stack
+    // `activation_params` and `handler` stays alive while `_operation` runs.
     let _operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-            &IAudioClient::IID as *const GUID,
-            Some(&*prop_variant as *const PROPVARIANT),
+            from_ref::<GUID>(&IAudioClient::IID),
+            Some(from_ref(&*prop_variant)),
             &handler,
         )
     }
@@ -191,13 +200,17 @@ fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient, MediaError
 }
 
 fn activate_system_loopback_client() -> Result<IAudioClient, MediaError> {
+    // SAFETY: COM MTA is initialized on this capture thread; MMDeviceEnumerator and
+    // GetDefaultAudioEndpoint return ref-counted COM interfaces managed by `windows-rs`.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| MediaError::AudioCapture(format!("CoCreateInstance failed: {e}")))?;
         let device = enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| MediaError::AudioCapture(format!("GetDefaultAudioEndpoint failed: {e}")))?;
+            .map_err(|e| {
+                MediaError::AudioCapture(format!("GetDefaultAudioEndpoint failed: {e}"))
+            })?;
         device
             .Activate::<IAudioClient>(CLSCTX_ALL, None)
             .map_err(|e| MediaError::AudioCapture(format!("Device Activate failed: {e}")))
@@ -210,6 +223,8 @@ fn run_wasapi_capture_loop(
     warning_tx: Option<mpsc::UnboundedSender<String>>,
     cancel: CancellationToken,
 ) -> Result<(), MediaError> {
+    // SAFETY: Initializes COM MTA for this dedicated capture thread; paired with `CoUninitialize`
+    // after all COM interfaces drop at the end of the closure below.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -227,9 +242,8 @@ fn run_wasapi_capture_loop(
                             "WASAPI process loopback unavailable; falling back to system global audio"
                         );
                         if let Some(wtx) = &warning_tx {
-                            let _ = wtx.send(
-                                rust_i18n::t!("warnings.audio_fallback_system").into_owned(),
-                            );
+                            let _ = wtx
+                                .send(rust_i18n::t!("warnings.audio_fallback_system").into_owned());
                         }
                         activate_system_loopback_client()?
                     }
@@ -250,6 +264,8 @@ fn run_wasapi_capture_loop(
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
+        // SAFETY: `audio_client` is a valid initialized `IAudioClient` and `wave_format` is a
+        // valid stack `WAVEFORMATEX` describing 48 kHz stereo IEEE float PCM.
         unsafe {
             audio_client
                 .Initialize(
@@ -260,46 +276,52 @@ fn run_wasapi_capture_loop(
                     &wave_format,
                     None,
                 )
-                .map_err(|e| MediaError::AudioCapture(format!("IAudioClient::Initialize failed: {e}")))?;
+                .map_err(|e| {
+                    MediaError::AudioCapture(format!("IAudioClient::Initialize failed: {e}"))
+                })?;
         }
 
+        // SAFETY: Creates an anonymous auto-reset Win32 event closed before exiting this closure.
         let event_handle: HANDLE = unsafe {
             CreateEventW(None, false, false, None)
                 .map_err(|e| MediaError::AudioCapture(format!("CreateEventW failed: {e}")))?
         };
 
+        // SAFETY: `event_handle` is a valid Win32 event handle that outlives `audio_client.Stop()`.
         unsafe {
             audio_client
                 .SetEventHandle(event_handle)
                 .map_err(|e| MediaError::AudioCapture(format!("SetEventHandle failed: {e}")))?;
         }
 
+        // SAFETY: `audio_client` has been successfully initialized and supports `IAudioCaptureClient`.
         let capture_client: IAudioCaptureClient = unsafe {
             audio_client
                 .GetService::<IAudioCaptureClient>()
-                .map_err(|e| MediaError::AudioCapture(format!("GetService<IAudioCaptureClient> failed: {e}")))?
+                .map_err(|e| {
+                    MediaError::AudioCapture(format!("GetService<IAudioCaptureClient> failed: {e}"))
+                })?
         };
 
+        // SAFETY: `audio_client` is initialized and bound to `event_handle`.
         unsafe {
-            audio_client
-                .Start()
-                .map_err(|e| MediaError::AudioCapture(format!("IAudioClient::Start failed: {e}")))?;
+            audio_client.Start().map_err(|e| {
+                MediaError::AudioCapture(format!("IAudioClient::Start failed: {e}"))
+            })?;
         }
 
         let mut sample_accum = Vec::with_capacity(RawAudioFrame::TOTAL_SAMPLES_20MS * 2);
 
         while !cancel.is_cancelled() {
+            // SAFETY: `event_handle` is a valid Win32 event handle created above.
             let wait_res = unsafe { WaitForSingleObject(event_handle, 50) };
             if wait_res != WAIT_OBJECT_0 {
                 continue;
             }
 
             loop {
-                let packet_frames = unsafe {
-                    capture_client
-                        .GetNextPacketSize()
-                        .unwrap_or(0)
-                };
+                // SAFETY: `capture_client` is active on this thread until `audio_client.Stop()`.
+                let packet_frames = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
                 if packet_frames == 0 {
                     break;
                 }
@@ -308,6 +330,7 @@ fn run_wasapi_capture_loop(
                 let mut frames_to_read = 0u32;
                 let mut flags = 0u32;
 
+                // SAFETY: Out-pointers are valid stack locals; buffer is released before next call.
                 let get_buf_res = unsafe {
                     capture_client.GetBuffer(
                         &mut data_ptr,
@@ -321,16 +344,20 @@ fn run_wasapi_capture_loop(
                     break;
                 }
 
-                let total_samples = (frames_to_read as usize) * (RawAudioFrame::CHANNELS as usize);
+                let total_samples =
+                    (frames_to_read as usize) * usize::from(RawAudioFrame::CHANNELS);
                 if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
                     sample_accum.extend(std::iter::repeat_n(0.0f32, total_samples));
                 } else {
+                    // SAFETY: WASAPI initialized with 32-bit stereo float guarantees `data_ptr` is
+                    // valid and aligned for `frames_to_read * 2` `f32` samples until `ReleaseBuffer`.
                     let float_slice = unsafe {
                         std::slice::from_raw_parts(data_ptr.cast::<f32>(), total_samples)
                     };
                     sample_accum.extend_from_slice(float_slice);
                 }
 
+                // SAFETY: Releases the exact `frames_to_read` returned by the paired `GetBuffer`.
                 unsafe {
                     let _ = capture_client.ReleaseBuffer(frames_to_read);
                 }
@@ -351,6 +378,7 @@ fn run_wasapi_capture_loop(
             }
         }
 
+        // SAFETY: Stops the active audio client and closes `event_handle` once after exiting the loop.
         unsafe {
             let _ = audio_client.Stop();
             let _ = CloseHandle(event_handle);
@@ -358,6 +386,8 @@ fn run_wasapi_capture_loop(
         Ok(())
     })();
 
+    // SAFETY: Matches the `CoInitializeEx` call at the start of `run_wasapi_capture_loop`, after
+    // all COM objects inside `result`'s closure have been dropped.
     unsafe {
         CoUninitialize();
     }

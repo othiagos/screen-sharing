@@ -32,16 +32,24 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy Lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings --force-warn missing-docs
 
       - name: Run Unit and E2E Tests (Linux)
         run: cargo test --workspace
+
+      - name: Check Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings --force-warn missing-docs"
+        run: cargo doc --workspace --no-deps
 
       - name: Build Linux Release Executables
         run: cargo build --release -p desktop-client -p sfu-server
@@ -80,7 +88,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Install NASM (for OpenH264 SIMD acceleration)
         uses: ilammy/setup-nasm@v1
@@ -88,8 +96,11 @@ jobs:
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
+      - name: Check Formatting (Windows)
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy Lints (Windows)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings --force-warn missing-docs
 
       - name: Run Unit and E2E Tests (Windows)
         run: cargo test --workspace

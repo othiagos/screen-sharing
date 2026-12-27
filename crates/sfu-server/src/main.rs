@@ -1,8 +1,10 @@
+//! Binary entrypoint for the standalone QUIC SFU server.
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use sfu_server::{spawn_sfu_server, tls::TlsSource, SfuServerConfig};
+use sfu_server::{SfuServerConfig, spawn_sfu_server, tls::TlsSource};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -25,32 +27,31 @@ async fn main() -> Result<()> {
     };
 
     let auth_token = std::env::var("SFU_AUTH_TOKEN").ok();
-    let tls = match (
+    let tls = if let (Some(cert), Some(key)) = (
         std::env::var("SFU_TLS_CERT").ok(),
         std::env::var("SFU_TLS_KEY").ok(),
     ) {
-        (Some(cert), Some(key)) => TlsSource::PemFiles {
+        TlsSource::PemFiles {
             cert_path: PathBuf::from(cert),
             key_path: PathBuf::from(key),
-        },
-        _ => {
-            let cert_dir = std::env::var("SFU_CERT_DIR")
-                .ok()
-                .map(PathBuf::from)
-                .or_else(|| Some(PathBuf::from("./.sfu-certs")));
-            let extra_sans = std::env::var("SFU_PUBLIC_HOST")
-                .ok()
-                .map(|h| {
-                    h.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            TlsSource::SelfSigned {
-                cert_dir,
-                extra_sans,
-            }
+        }
+    } else {
+        let cert_dir = std::env::var("SFU_CERT_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from("./.sfu-certs")));
+        let extra_sans = std::env::var("SFU_PUBLIC_HOST")
+            .ok()
+            .map(|h| {
+                h.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        TlsSource::SelfSigned {
+            cert_dir,
+            extra_sans,
         }
     };
 
@@ -63,10 +64,7 @@ async fn main() -> Result<()> {
     let (bound_addr, fingerprint, _state, handle) = spawn_sfu_server(config).await?;
     info!("SFU QUIC server ready on udp://{bound_addr}");
     info!("Server TLS SHA-256 Fingerprint: {fingerprint}");
-    if auth_token
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty())
-    {
+    if auth_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
         info!("SFU_AUTH_TOKEN authentication is ENABLED");
     } else {
         info!("SFU_AUTH_TOKEN is not set (open access; set SFU_AUTH_TOKEN to protect bandwidth)");

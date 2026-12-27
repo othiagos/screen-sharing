@@ -17,6 +17,34 @@ edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
 
+[workspace.lints.rust]
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# Lint groups use negative priority so individual lints (default priority 0) override them cleanly.
+all = { level = "deny", priority = -2 }
+perf = { level = "deny", priority = -2 }
+pedantic = { level = "warn", priority = -1 }
+
+# Core rules from rust-best-practices skill (Chapters 1, 2, 3, 4, 8)
+redundant_clone = "deny"
+needless_collect = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+
+# Pragmatic exceptions for video/audio pixel math, Win32/COM FFI, and GPUI layout code
+borrow_as_ptr = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+module_name_repetitions = "allow"
+
 [workspace.dependencies]
 shared-protocol = { path = "crates/shared-protocol" }
 sfu-server = { path = "crates/sfu-server" }

@@ -91,8 +91,10 @@ docker run -d --name sfu \
 ## Verification
 
 ```bash
-cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings --force-warn missing-docs
 cargo test --workspace
+RUSTDOCFLAGS="-D warnings --force-warn missing-docs" cargo doc --workspace --no-deps
 ```
 
 ## License

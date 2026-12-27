@@ -1,55 +1,58 @@
+//! Windows GPU screen & window capture via DXGI Desktop Duplication, `Windows.Graphics.Capture`,
+//! and GDI DIB fallback.
+
 #![cfg(target_os = "windows")]
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::ptr::null_mut;
+use std::ptr::{from_mut, null_mut};
 use std::sync::Arc;
 
 use fast_image_resize::Resizer;
 use shared_protocol::{CaptureTarget, TargetResolution};
 use tracing::{debug, warn};
-use windows::core::{Interface, IInspectable, HRESULT};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
-use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WAIT_TIMEOUT,
+    BOOL, CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    SRCCOPY,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
-use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE,
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClientRect, GetShellWindow, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
+use windows::core::{HRESULT, IInspectable, Interface};
 
 use crate::media::traits::{FrameBufferPool, MediaError, SharedFrameBuffer};
 use crate::media::video::scale_pixel_buffer_pooled;
@@ -60,6 +63,12 @@ pub enum CapturePoll {
     Frame(u32, u32, SharedFrameBuffer),
     /// Source screen/window had no compositor damage since the previous frame.
     Unchanged,
+}
+
+#[derive(Default)]
+struct StagingTexture {
+    tex: Option<ID3D11Texture2D>,
+    dims: (u32, u32),
 }
 
 fn has_non_zero_sample(buf: &[u8]) -> bool {
@@ -77,8 +86,7 @@ pub struct DxgiMonitorDuplicator {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
-    staging_tex: Option<ID3D11Texture2D>,
-    staging_dims: (u32, u32),
+    staging: StagingTexture,
     last_bgra: Vec<u8>,
     width: u32,
     height: u32,
@@ -87,7 +95,14 @@ pub struct DxgiMonitorDuplicator {
 }
 
 impl DxgiMonitorDuplicator {
+    /// Initializes DXGI Desktop Duplication for the monitor matching `monitor_id_hint` or name.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::VideoCapture`] if DXGI/D3D11 initialization or desktop duplication
+    /// fails.
     pub fn new(monitor_id_hint: u32, monitor_name_hint: &str) -> Result<Self, MediaError> {
+        // SAFETY: All DXGI/D3D11 calls follow Win32 COM lifetime rules; returned COM interfaces
+        // are owned by `windows-rs` smart pointers and checked for `Ok`/non-null before use.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()
                 .map_err(|e| MediaError::VideoCapture(format!("CreateDXGIFactory1: {e}")))?;
@@ -108,8 +123,7 @@ impl DxgiMonitorDuplicator {
                             .iter()
                             .position(|&c| c == 0)
                             .unwrap_or(desc.DeviceName.len());
-                        let dev_name =
-                            String::from_utf16_lossy(&desc.DeviceName[..dev_name_len]);
+                        let dev_name = String::from_utf16_lossy(&desc.DeviceName[..dev_name_len]);
 
                         if fallback_pair.is_none() {
                             fallback_pair = Some((adapter.clone(), output.clone()));
@@ -171,8 +185,7 @@ impl DxgiMonitorDuplicator {
                 device,
                 context,
                 dupl,
-                staging_tex: None,
-                staging_dims: (0, 0),
+                staging: StagingTexture::default(),
                 last_bgra: Vec::new(),
                 width,
                 height,
@@ -187,6 +200,11 @@ impl DxgiMonitorDuplicator {
         Ok(())
     }
 
+    /// Acquires the next changed desktop frame, scales it into `pool`, or reports
+    /// [`CapturePoll::Unchanged`].
+    ///
+    /// # Errors
+    /// Returns [`MediaError::VideoCapture`] on fatal DXGI acquisition or scaling failures.
     pub fn poll_scaled_frame(
         &mut self,
         resizer: &mut Resizer,
@@ -194,6 +212,8 @@ impl DxgiMonitorDuplicator {
         resolution: TargetResolution,
         clamp_1080p: bool,
     ) -> Result<CapturePoll, MediaError> {
+        // SAFETY: `self.dupl`, `self.device`, and `self.context` are valid paired D3D11/DXGI
+        // objects owned by `self`; `ReleaseFrame` is always invoked after `AcquireNextFrame` succeeds.
         unsafe {
             let timeout_ms = if self.last_bgra.is_empty() { 32 } else { 0 };
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -213,16 +233,16 @@ impl DxgiMonitorDuplicator {
                         let src_tex: ID3D11Texture2D = res.cast().map_err(|e| {
                             MediaError::VideoCapture(format!("ID3D11Texture2D cast: {e}"))
                         })?;
-                        copy_texture_to_bgra_vec(
+                        let (w, h) = copy_texture_to_bgra_vec(
                             &self.device,
                             &self.context,
-                            &mut self.staging_tex,
-                            &mut self.staging_dims,
+                            &mut self.staging,
                             &src_tex,
                             &mut self.last_bgra,
-                            &mut self.width,
-                            &mut self.height,
-                        )
+                        )?;
+                        self.width = w;
+                        self.height = h;
+                        Ok(())
                     })();
 
                     let _ = self.dupl.ReleaseFrame();
@@ -259,16 +279,21 @@ impl DxgiMonitorDuplicator {
         }
     }
 
+    /// Returns the captured monitor's native dimensions if known.
+    #[must_use]
     pub fn source_dims(&self) -> Option<(u32, u32)> {
         (self.width > 1 && self.height > 1).then_some((self.width, self.height))
     }
 }
 
 /// Returns `true` if `pid == 0` (unknown) or the Win32 process is still running.
+#[must_use]
 pub fn is_win32_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return true;
     }
+    // SAFETY: `OpenProcess` returns an owned kernel handle when `Ok`, which is closed via
+    // `CloseHandle` before returning; `exit_code` is an initialized stack local.
     unsafe {
         match OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -306,8 +331,7 @@ struct WgcSession {
     winrt_device: IDirect3DDevice,
     frame_pool: Direct3D11CaptureFramePool,
     _session: GraphicsCaptureSession,
-    staging_tex: Option<ID3D11Texture2D>,
-    staging_dims: (u32, u32),
+    staging: StagingTexture,
     last_bgra: Vec<u8>,
     width: u32,
     height: u32,
@@ -318,6 +342,8 @@ type PolledBgra<'a> = (u32, u32, &'a [u8]);
 
 impl WgcSession {
     fn new(hwnd: HWND) -> Result<Self, MediaError> {
+        // SAFETY: Initializes WinRT MTA on this capture thread and constructs owned D3D11/WGC
+        // COM interfaces for a validated `hwnd`.
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
 
@@ -336,9 +362,8 @@ impl WgcSession {
             )
             .map_err(|e| MediaError::VideoCapture(format!("WGC D3D11CreateDevice failed: {e}")))?;
 
-            let device = device.ok_or_else(|| {
-                MediaError::VideoCapture("WGC D3D11 device was null".to_string())
-            })?;
+            let device = device
+                .ok_or_else(|| MediaError::VideoCapture("WGC D3D11 device was null".to_string()))?;
             let context = context.ok_or_else(|| {
                 MediaError::VideoCapture("WGC D3D11 context was null".to_string())
             })?;
@@ -364,9 +389,9 @@ impl WgcSession {
             let item: GraphicsCaptureItem = interop.CreateForWindow(hwnd).map_err(|e| {
                 MediaError::VideoCapture(format!("WGC CreateForWindow failed: {e}"))
             })?;
-            let item_size = item
-                .Size()
-                .map_err(|e| MediaError::VideoCapture(format!("WGC GraphicsCaptureItem::Size: {e}")))?;
+            let item_size = item.Size().map_err(|e| {
+                MediaError::VideoCapture(format!("WGC GraphicsCaptureItem::Size: {e}"))
+            })?;
             let pool_size = SizeInt32 {
                 Width: item_size.Width.max(2),
                 Height: item_size.Height.max(2),
@@ -378,9 +403,7 @@ impl WgcSession {
                 2,
                 pool_size,
             )
-            .map_err(|e| {
-                MediaError::VideoCapture(format!("WGC CreateFreeThreaded failed: {e}"))
-            })?;
+            .map_err(|e| MediaError::VideoCapture(format!("WGC CreateFreeThreaded failed: {e}")))?;
 
             let session = frame_pool.CreateCaptureSession(&item).map_err(|e| {
                 MediaError::VideoCapture(format!("WGC CreateCaptureSession failed: {e}"))
@@ -388,9 +411,9 @@ impl WgcSession {
             // Suppress yellow capture border on Win11 and keep game cursor visible if supported.
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(true);
-            session.StartCapture().map_err(|e| {
-                MediaError::VideoCapture(format!("WGC StartCapture failed: {e}"))
-            })?;
+            session
+                .StartCapture()
+                .map_err(|e| MediaError::VideoCapture(format!("WGC StartCapture failed: {e}")))?;
 
             Ok(Self {
                 device,
@@ -398,8 +421,7 @@ impl WgcSession {
                 winrt_device,
                 frame_pool,
                 _session: session,
-                staging_tex: None,
-                staging_dims: (0, 0),
+                staging: StagingTexture::default(),
                 last_bgra: Vec::new(),
                 width: 0,
                 height: 0,
@@ -418,9 +440,7 @@ impl WgcSession {
             return Ok(None);
         };
 
-        let content_size = frame
-            .ContentSize()
-            .unwrap_or(self.pool_size);
+        let content_size = frame.ContentSize().unwrap_or(self.pool_size);
         if content_size.Width > 1
             && content_size.Height > 1
             && (content_size.Width != self.pool_size.Width
@@ -441,24 +461,26 @@ impl WgcSession {
         let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| {
             MediaError::VideoCapture(format!("WGC IDirect3DDxgiInterfaceAccess: {e}"))
         })?;
+        // SAFETY: `surface` was produced by `Direct3D11CaptureFramePool`, whose underlying DXGI
+        // surface implements `ID3D11Texture2D`.
         let src_tex: ID3D11Texture2D = unsafe {
-            access
-                .GetInterface()
-                .map_err(|e| MediaError::VideoCapture(format!("WGC GetInterface<ID3D11Texture2D>: {e}")))?
+            access.GetInterface().map_err(|e| {
+                MediaError::VideoCapture(format!("WGC GetInterface<ID3D11Texture2D>: {e}"))
+            })?
         };
 
-        unsafe {
+        // SAFETY: `self.device`, `self.context`, and `src_tex` belong to the same D3D11 device.
+        let (w, h) = unsafe {
             copy_texture_to_bgra_vec(
                 &self.device,
                 &self.context,
-                &mut self.staging_tex,
-                &mut self.staging_dims,
+                &mut self.staging,
                 &src_tex,
                 &mut self.last_bgra,
-                &mut self.width,
-                &mut self.height,
-            )?;
-        }
+            )?
+        };
+        self.width = w;
+        self.height = h;
 
         Ok(Some((self.width, self.height, &self.last_bgra)))
     }
@@ -472,6 +494,8 @@ impl Drop for WgcSession {
 }
 
 impl Win32WindowCapturer {
+    /// Creates a new window capturer targeting `(id, title, pid)`.
+    #[must_use]
     pub fn new(id: u32, title: String, pid: u32) -> Self {
         Self {
             id,
@@ -484,10 +508,17 @@ impl Win32WindowCapturer {
         }
     }
 
+    /// Returns the most recently observed native dimensions of the captured window.
+    #[must_use]
     pub fn last_source_dims(&self) -> Option<(u32, u32)> {
         self.last_source_dims
     }
 
+    /// Polls the target window via WGC (or GDI DIB fallback) and scales into `pool`.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::SourceNotFound`] if the window/process exited, or
+    /// [`MediaError::VideoCapture`] on capture/scaling failures.
     pub fn poll_scaled_frame(
         &mut self,
         resizer: &mut Resizer,
@@ -502,6 +533,7 @@ impl Win32WindowCapturer {
             self.wgc = None;
             self.wgc_attempted = false;
         }
+        // SAFETY: `hwnd` was just validated by `resolve_hwnd`.
         if unsafe { IsIconic(hwnd).as_bool() } {
             // Minimized windows don't produce compositor surfaces until restored.
             return Ok(CapturePoll::Unchanged);
@@ -556,6 +588,9 @@ impl Win32WindowCapturer {
         resolution: TargetResolution,
         clamp_1080p: bool,
     ) -> Result<CapturePoll, MediaError> {
+        // SAFETY: `hwnd` is validated by `resolve_hwnd`; `hdc_src` is always released via
+        // `ReleaseDC`, and `self.gdi_fallback.dib_ptr` is guaranteed non-null and sized to
+        // `w * h * 4` bytes whenever `ensure_size` returns `true`.
         unsafe {
             let mut client = RECT::default();
             let mut use_window_dc = false;
@@ -563,9 +598,8 @@ impl Win32WindowCapturer {
                 || (client.right - client.left) <= 1
                 || (client.bottom - client.top) <= 1
             {
-                GetWindowRect(hwnd, &mut client).map_err(|e| {
-                    MediaError::VideoCapture(format!("GetWindowRect failed: {e}"))
-                })?;
+                GetWindowRect(hwnd, &mut client)
+                    .map_err(|e| MediaError::VideoCapture(format!("GetWindowRect failed: {e}")))?;
                 use_window_dc = true;
             }
             let w = (client.right - client.left).max(2) as u32;
@@ -579,7 +613,9 @@ impl Win32WindowCapturer {
 
             if !self.gdi_fallback.ensure_size(hdc_src, w, h) {
                 ReleaseDC(hwnd, hdc_src);
-                return Err(MediaError::VideoCapture("GDI DIB allocation failed".to_string()));
+                return Err(MediaError::VideoCapture(
+                    "GDI DIB allocation failed".to_string(),
+                ));
             }
 
             let ok_blt = BitBlt(
@@ -608,31 +644,23 @@ impl Win32WindowCapturer {
             }
 
             let raw_after = std::slice::from_raw_parts(self.gdi_fallback.dib_ptr, total_bytes);
-            let (dst_w, dst_h, scaled) = scale_pixel_buffer_pooled(
-                resizer,
-                pool,
-                raw_after,
-                w,
-                h,
-                resolution,
-                clamp_1080p,
-            )?;
+            let (dst_w, dst_h, scaled) =
+                scale_pixel_buffer_pooled(resizer, pool, raw_after, w, h, resolution, clamp_1080p)?;
             Ok(CapturePoll::Frame(dst_w, dst_h, scaled))
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn copy_texture_to_bgra_vec(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-    staging_tex: &mut Option<ID3D11Texture2D>,
-    staging_dims: &mut (u32, u32),
+    staging: &mut StagingTexture,
     src_tex: &ID3D11Texture2D,
     out_bgra: &mut Vec<u8>,
-    out_w: &mut u32,
-    out_h: &mut u32,
-) -> Result<(), MediaError> {
+) -> Result<(u32, u32), MediaError> {
+    // SAFETY: Caller guarantees `device`, `context`, and `src_tex` belong to the same D3D11
+    // device; staging texture matches `w x h` BGRA8, `mapped.pData` is valid for `h * RowPitch`
+    // bytes until `Unmap`, and `out_bgra` is resized to `w * h * 4` before copying.
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         src_tex.GetDesc(&mut desc);
@@ -644,7 +672,7 @@ unsafe fn copy_texture_to_bgra_vec(
             ));
         }
 
-        if staging_tex.is_none() || *staging_dims != (w, h) {
+        if staging.tex.is_none() || staging.dims != (w, h) {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -664,16 +692,20 @@ unsafe fn copy_texture_to_bgra_vec(
             device
                 .CreateTexture2D(&staging_desc, None, Some(&mut new_tex))
                 .map_err(|e| MediaError::VideoCapture(format!("CreateTexture2D staging: {e}")))?;
-            *staging_tex = new_tex;
-            *staging_dims = (w, h);
+            staging.tex = new_tex;
+            staging.dims = (w, h);
         }
 
-        let staging = staging_tex.as_ref().unwrap();
-        context.CopyResource(staging, src_tex);
+        let Some(staging_tex) = staging.tex.as_ref() else {
+            return Err(MediaError::VideoCapture(
+                "CreateTexture2D returned null staging texture".to_string(),
+            ));
+        };
+        context.CopyResource(staging_tex, src_tex);
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
-            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .Map(staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(|e| MediaError::VideoCapture(format!("ID3D11DeviceContext::Map: {e}")))?;
 
         let row_bytes = (w as usize) * 4;
@@ -695,10 +727,8 @@ unsafe fn copy_texture_to_bgra_vec(
             }
         }
 
-        context.Unmap(staging, 0);
-        *out_w = w;
-        *out_h = h;
-        Ok(())
+        context.Unmap(staging_tex, 0);
+        Ok((w, h))
     }
 }
 
@@ -726,6 +756,8 @@ impl Default for GdiDibSurface {
 
 impl GdiDibSurface {
     unsafe fn cleanup(&mut self) {
+        // SAFETY: Restores the original GDI object before deleting the owned DIB bitmap and
+        // memory DC, then resets all handles and raw pointers to null/invalid.
         unsafe {
             if !self.hdc_mem.is_invalid() {
                 if !self.old_obj.is_invalid() {
@@ -746,6 +778,8 @@ impl GdiDibSurface {
     }
 
     unsafe fn ensure_size(&mut self, hdc_ref: HDC, width: u32, height: u32) -> bool {
+        // SAFETY: `hdc_ref` is a valid device context; `CreateDIBSection` allocates a top-down
+        // 32-bpp BGRA buffer of `width * height * 4` bytes valid while `hbitmap` is alive.
         unsafe {
             if !self.hdc_mem.is_invalid()
                 && !self.dib_ptr.is_null()
@@ -804,6 +838,7 @@ impl GdiDibSurface {
 
 impl Drop for GdiDibSurface {
     fn drop(&mut self) {
+        // SAFETY: `cleanup` releases only the GDI resources owned by `self`.
         unsafe {
             self.cleanup();
         }
@@ -822,6 +857,8 @@ fn is_ignored_system_title(title: &str) -> bool {
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `EnumWindows` invokes this callback synchronously on the calling thread with the
+    // `lparam` pointer constructed in `list_windows_win32_with_dims` from a live `Vec`.
     unsafe {
         let out = &mut *(lparam.0 as *mut Vec<(CaptureTarget, Option<(u32, u32)>)>);
 
@@ -840,7 +877,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
             if DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_CLOAKED,
-                (&mut cloaked as *mut u32).cast::<c_void>(),
+                from_mut(&mut cloaked).cast::<c_void>(),
                 size_of::<u32>() as u32,
             )
             .is_ok()
@@ -913,15 +950,21 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     }
 }
 
+/// Enumerates visible capturable Win32 application windows along with optional `(width, height)`.
+#[must_use]
 pub fn list_windows_win32_with_dims() -> Vec<(CaptureTarget, Option<(u32, u32)>)> {
     let mut windows: Vec<(CaptureTarget, Option<(u32, u32)>)> = Vec::new();
+    // SAFETY: `EnumWindows` completes synchronously before `windows` is moved or returned, so
+    // `enum_windows_proc` has exclusive mutable access to `windows` during enumeration.
     unsafe {
-        let lparam = LPARAM((&mut windows as *mut Vec<(CaptureTarget, Option<(u32, u32)>)>) as isize);
+        let lparam = LPARAM(from_mut(&mut windows) as isize);
         let _ = EnumWindows(Some(enum_windows_proc), lparam);
     }
     windows
 }
 
+/// Enumerates visible capturable Win32 application windows.
+#[must_use]
 pub fn list_windows_win32() -> Vec<CaptureTarget> {
     list_windows_win32_with_dims()
         .into_iter()
@@ -929,6 +972,10 @@ pub fn list_windows_win32() -> Vec<CaptureTarget> {
         .collect()
 }
 
+/// Resolves and validates a live Win32 `HWND` matching `(id, title_hint, pid_hint)`.
+///
+/// # Errors
+/// Returns [`MediaError::SourceNotFound`] if the process exited or no matching window exists.
 pub fn resolve_hwnd(id: u32, title_hint: &str, pid_hint: u32) -> Result<HWND, MediaError> {
     if pid_hint > 0 && !is_win32_process_alive(pid_hint) {
         return Err(MediaError::SourceNotFound(format!(
@@ -937,11 +984,13 @@ pub fn resolve_hwnd(id: u32, title_hint: &str, pid_hint: u32) -> Result<HWND, Me
     }
 
     let candidate = HWND(id as usize as *mut c_void);
+    // SAFETY: `IsWindow` safely validates arbitrary handle values without dereferencing memory.
     if unsafe { IsWindow(candidate).as_bool() } {
         if pid_hint == 0 {
             return Ok(candidate);
         }
         let mut actual_pid: u32 = 0;
+        // SAFETY: `candidate` was validated by `IsWindow` and `actual_pid` is a valid stack local.
         unsafe { GetWindowThreadProcessId(candidate, Some(&mut actual_pid)) };
         if actual_pid == 0 || actual_pid == pid_hint {
             return Ok(candidate);
@@ -952,7 +1001,7 @@ pub fn resolve_hwnd(id: u32, title_hint: &str, pid_hint: u32) -> Result<HWND, Me
         if let CaptureTarget::Window {
             id: win_id,
             title,
-            pid: win_pid,
+            pid: win_process_id,
         } = target
             && crate::media::video::matches_window_candidate(
                 id,
@@ -960,7 +1009,7 @@ pub fn resolve_hwnd(id: u32, title_hint: &str, pid_hint: u32) -> Result<HWND, Me
                 pid_hint,
                 win_id,
                 &title,
-                win_pid,
+                win_process_id,
             )
         {
             return Ok(HWND(win_id as usize as *mut c_void));

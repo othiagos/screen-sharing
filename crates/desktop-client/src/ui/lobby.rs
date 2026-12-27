@@ -79,9 +79,10 @@ impl LobbyEntities {
             window,
             |this: &mut AppView, state, ev: &SelectEvent<Vec<String>>, window, cx| {
                 if let SelectEvent::Confirm(Some(_)) = ev
-                    && let Some(ix) = state.read(cx).selected_index(cx) {
-                        this.set_locale(AppLocale::from_index(ix.row), window, cx);
-                    }
+                    && let Some(ix) = state.read(cx).selected_index(cx)
+                {
+                    this.set_locale(AppLocale::from_index(ix.row), window, cx);
+                }
             },
         );
         let sub_room = cx.subscribe(&room_id, |this: &mut AppView, _, ev: &InputEvent, cx| {
@@ -195,16 +196,11 @@ pub fn render_lobby(
                         t!("tofu.first_title").into_owned()
                     }),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(if changed {
-                        t!("tofu.changed_body", server = tofu.server_addr.as_str()).into_owned()
-                    } else {
-                        t!("tofu.first_body", server = tofu.server_addr.as_str()).into_owned()
-                    }),
-            )
+            .child(div().text_sm().text_color(muted).child(if changed {
+                t!("tofu.changed_body", server = tofu.server_addr.as_str()).into_owned()
+            } else {
+                t!("tofu.first_body", server = tofu.server_addr.as_str()).into_owned()
+            }))
             .when_some(tofu.changed_from.clone(), |el, old_fp| {
                 el.child(
                     v_flex()
@@ -231,17 +227,12 @@ pub fn render_lobby(
                     .bg(bg)
                     .border_1()
                     .border_color(border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(if changed {
-                                t!("tofu.current_code").into_owned()
-                            } else {
-                                t!("tofu.verification_code").into_owned()
-                            }),
-                    )
-                    .child(div().text_xs().text_color(fg).child(tofu.fingerprint.clone())),
+                    .child(div().text_xs().text_color(muted).child(if changed {
+                        t!("tofu.current_code").into_owned()
+                    } else {
+                        t!("tofu.verification_code").into_owned()
+                    }))
+                    .child(div().text_xs().text_color(fg).child(tofu.fingerprint)),
             )
             .child(
                 h_flex()
@@ -257,7 +248,9 @@ pub fn render_lobby(
                         Button::new("tofu-trust")
                             .primary()
                             .label(t!("tofu.trust_connect").into_owned())
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm_tofu_and_connect(cx))),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.confirm_tofu_and_connect(cx)),
+                            ),
                     ),
             )
     } else {
@@ -306,9 +299,11 @@ pub fn render_lobby(
                                         Switch::new("theme-toggle")
                                             .checked(is_dark)
                                             .label(t!("lobby.theme_dark").into_owned())
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.toggle_theme(*checked, cx);
-                                            })),
+                                            .on_click(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.toggle_theme(*checked, cx);
+                                                },
+                                            )),
                                     ),
                             ),
                     )

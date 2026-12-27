@@ -1,19 +1,26 @@
+//! Internationalization (`i18n`) helpers for English, Spanish, and Brazilian Portuguese.
+
 use rust_i18n::t;
-use shared_protocol::{ThrottleReason, TEXT_FOCUS_FPS};
+use shared_protocol::{TEXT_FOCUS_FPS, ThrottleReason};
 
 /// Supported application languages, with English (`en`) as default fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppLocale {
+    /// English (`en`).
     #[default]
     En,
+    /// Spanish (`es`).
     Es,
+    /// Brazilian Portuguese (`pt-BR`).
     PtBr,
 }
 
 impl AppLocale {
+    /// All supported locales in UI selector order.
     pub const ALL: [Self; 3] = [Self::En, Self::Es, Self::PtBr];
 
-    /// Canonical BCP-47 locale tag matching `locales/<code >.yml`.
+    /// Canonical BCP-47 locale tag matching `locales/<code>.yml`.
+    #[must_use]
     pub fn code(self) -> &'static str {
         match self {
             Self::En => "en",
@@ -23,6 +30,7 @@ impl AppLocale {
     }
 
     /// Autonym displayed in the language selector so users can recognize their language immediately.
+    #[must_use]
     pub fn native_name(self) -> &'static str {
         match self {
             Self::En => "English",
@@ -31,6 +39,8 @@ impl AppLocale {
         }
     }
 
+    /// Zero-based index into [`Self::ALL`].
+    #[must_use]
     pub fn index(self) -> usize {
         match self {
             Self::En => 0,
@@ -39,11 +49,15 @@ impl AppLocale {
         }
     }
 
+    /// Resolves a zero-based selector index back to an [`AppLocale`], defaulting to English.
+    #[must_use]
     pub fn from_index(idx: usize) -> Self {
         Self::ALL.get(idx).copied().unwrap_or(Self::En)
     }
 
-    /// Maps an arbitrary OS or config locale tag (e.g. `"pt_BR.UTF-8"`, `"es-MX"`, `"en-US"`) to a supported locale.
+    /// Maps an arbitrary OS or config locale tag (e.g. `"pt_BR.UTF-8"`, `"es-MX"`, `"en-US"`) to a
+    /// supported locale.
+    #[must_use]
     pub fn from_tag(tag: &str) -> Self {
         let normalized = tag
             .trim()
@@ -62,6 +76,7 @@ impl AppLocale {
     }
 
     /// Parses an explicitly saved locale preference (returning `None` if unrecognized or blank).
+    #[must_use]
     pub fn from_saved(tag: &str) -> Option<Self> {
         let normalized = tag.trim().replace('_', "-").to_ascii_lowercase();
         if normalized.is_empty() {
@@ -78,15 +93,16 @@ impl AppLocale {
         }
     }
 
-    /// Resolves the initial locale from saved `AppConfig` or the host OS locale (defaulting to English).
+    /// Resolves the initial locale from saved `AppConfig` or the host OS locale (defaulting to
+    /// English).
+    #[must_use]
     pub fn from_saved_or_system(saved: Option<&str>) -> Self {
         if let Some(locale) = saved.and_then(Self::from_saved) {
             return locale;
         }
         sys_locale::get_locale()
             .as_deref()
-            .map(Self::from_tag)
-            .unwrap_or(Self::En)
+            .map_or(Self::En, Self::from_tag)
     }
 }
 
@@ -98,11 +114,13 @@ pub fn apply_locale(locale: AppLocale) {
 }
 
 /// Returns the currently active application locale.
+#[must_use]
 pub fn current_locale() -> AppLocale {
     AppLocale::from_tag(&rust_i18n::locale())
 }
 
 /// Localized video mode label (`Sharp Text` / `Texto nítido` / `Texto Nítido` or `{fps} FPS`).
+#[must_use]
 pub fn video_mode_label(fps: u8) -> String {
     if fps <= TEXT_FOCUS_FPS {
         t!("modes.sharp_text").into_owned()
@@ -112,6 +130,7 @@ pub fn video_mode_label(fps: u8) -> String {
 }
 
 /// Localized technical throttle label for the on-demand Details overlay.
+#[must_use]
 pub fn throttle_reason_label(reason: ThrottleReason) -> String {
     match reason {
         ThrottleReason::None => t!("details.throttle_normal").into_owned(),
@@ -123,8 +142,9 @@ pub fn throttle_reason_label(reason: ThrottleReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
 
     fn parse_flat_yaml_keys(raw: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
@@ -201,24 +221,30 @@ mod tests {
         let es = parse_flat_yaml_keys(include_str!("../locales/es.yml"));
         let pt_br = parse_flat_yaml_keys(include_str!("../locales/pt-BR.yml"));
 
-        let en_keys: BTreeSet<&String> = en.keys().collect();
-        let es_keys: BTreeSet<&String> = es.keys().collect();
-        let pt_keys: BTreeSet<&String> = pt_br.keys().collect();
+        let english_keys: BTreeSet<&String> = en.keys().collect();
+        let spanish_keys: BTreeSet<&String> = es.keys().collect();
+        let portuguese_keys: BTreeSet<&String> = pt_br.keys().collect();
 
-        assert!(!en_keys.is_empty());
-        assert_eq!(en_keys, es_keys, "es.yml keys must match en.yml 100%");
-        assert_eq!(en_keys, pt_keys, "pt-BR.yml keys must match en.yml 100%");
+        assert!(!english_keys.is_empty());
+        assert_eq!(
+            english_keys, spanish_keys,
+            "es.yml keys must match en.yml 100%"
+        );
+        assert_eq!(
+            english_keys, portuguese_keys,
+            "pt-BR.yml keys must match en.yml 100%"
+        );
 
         for (key, en_val) in &en {
-            let en_ph = extract_placeholders(en_val);
-            let es_ph = extract_placeholders(&es[key]);
-            let pt_ph = extract_placeholders(&pt_br[key]);
+            let english_placeholders = extract_placeholders(en_val);
+            let spanish_placeholders = extract_placeholders(&es[key]);
+            let portuguese_placeholders = extract_placeholders(&pt_br[key]);
             assert_eq!(
-                en_ph, es_ph,
+                english_placeholders, spanish_placeholders,
                 "es.yml placeholders mismatch for key '{key}'"
             );
             assert_eq!(
-                en_ph, pt_ph,
+                english_placeholders, portuguese_placeholders,
                 "pt-BR.yml placeholders mismatch for key '{key}'"
             );
         }

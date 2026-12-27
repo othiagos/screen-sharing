@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::media::video::{capture_preview_with_source, list_capture_sources, CaptureSourceInfo};
+use crate::media::video::{CaptureSourceInfo, capture_preview_with_source, list_capture_sources};
 use crate::ui::video_surface::bgra_to_render_image;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -15,8 +15,8 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 use shared_protocol::{
-    sanitize_video_fps, AudioCaptureMode, CaptureTarget, StreamConfig, TargetResolution,
-    TEXT_FOCUS_FPS,
+    AudioCaptureMode, CaptureTarget, StreamConfig, TEXT_FOCUS_FPS, TargetResolution,
+    sanitize_video_fps,
 };
 use std::sync::Arc;
 
@@ -59,10 +59,7 @@ fn format_preview_error(raw: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub enum PickerModalEvent {
-    Start {
-        config: StreamConfig,
-        label: String,
-    },
+    Start { config: StreamConfig, label: String },
     Cancelled,
 }
 
@@ -151,9 +148,10 @@ impl PickerModalState {
             |this, state, ev: &SelectEvent<Vec<String>>, cx| {
                 if let SelectEvent::Confirm(Some(_)) = ev
                     && let Some(ix) = state.read(cx).selected_index(cx)
-                        && let Some(&res) = this.allowed_resolutions.get(ix.row) {
-                            this.preferred_resolution = res;
-                        }
+                    && let Some(&res) = this.allowed_resolutions.get(ix.row)
+                {
+                    this.preferred_resolution = res;
+                }
             },
         );
         let sub_audio = cx.subscribe(
@@ -161,10 +159,11 @@ impl PickerModalState {
             |this, state, ev: &SelectEvent<Vec<String>>, cx| {
                 if let SelectEvent::Confirm(Some(_)) = ev
                     && let Some(ix) = state.read(cx).selected_index(cx)
-                        && let Some(&choice) = this.allowed_audio.get(ix.row) {
-                            this.audio_manual_override = Some(choice);
-                            cx.notify();
-                        }
+                    && let Some(&choice) = this.allowed_audio.get(ix.row)
+                {
+                    this.audio_manual_override = Some(choice);
+                    cx.notify();
+                }
             },
         );
 
@@ -200,8 +199,8 @@ impl PickerModalState {
             _subs: vec![sub_res, sub_audio],
         };
 
-        let visible = modal.filtered_sources();
-        modal.selected_target = visible.first().map(|s| s.target.clone());
+        let first_target = modal.filtered_sources().next().map(|s| s.target.clone());
+        modal.selected_target = first_target;
         modal.sync_audio_options(true, window, cx);
         modal.sync_resolution_options(window, cx);
         if modal.selected_target.is_some() {
@@ -210,15 +209,13 @@ impl PickerModalState {
         modal
     }
 
-    fn filtered_sources(&self) -> Vec<&CaptureSourceInfo> {
-        self.sources
-            .iter()
-            .filter(|s| match self.active_tab {
-                0 => matches!(s.target, CaptureTarget::Monitor { .. }),
-                1 => matches!(s.target, CaptureTarget::Window { .. }),
-                _ => matches!(s.target, CaptureTarget::PortalWayland),
-            })
-            .collect()
+    fn filtered_sources(&self) -> impl Iterator<Item = &CaptureSourceInfo> {
+        let active_tab = self.active_tab;
+        self.sources.iter().filter(move |s| match active_tab {
+            0 => matches!(s.target, CaptureTarget::Monitor { .. }),
+            1 => matches!(s.target, CaptureTarget::Window { .. }),
+            _ => matches!(s.target, CaptureTarget::PortalWayland),
+        })
     }
 
     fn selected_source_info(&self) -> Option<&CaptureSourceInfo> {
@@ -231,6 +228,7 @@ impl PickerModalState {
             .or_else(|| self.selected_source_info().and_then(|s| s.source_dims))
     }
 
+    #[must_use]
     pub fn selected_target_label(&self) -> String {
         if let Some(info) = self.selected_source_info() {
             return info.display_label.clone();
@@ -317,17 +315,13 @@ impl PickerModalState {
             .sources
             .iter()
             .any(|s| matches!(s.target, CaptureTarget::PortalWayland));
-        let filtered: Vec<CaptureTarget> = self
-            .filtered_sources()
-            .into_iter()
-            .map(|s| s.target.clone())
-            .collect();
-        if let Some(cur) = &self.selected_target {
-            if !filtered.contains(cur) {
-                self.selected_target = filtered.first().cloned();
-            }
-        } else {
-            self.selected_target = filtered.first().cloned();
+        let keep_selected = self
+            .selected_target
+            .as_ref()
+            .is_some_and(|cur| self.filtered_sources().any(|s| &s.target == cur));
+        if !keep_selected {
+            let first_target = self.filtered_sources().next().map(|s| s.target.clone());
+            self.selected_target = first_target;
         }
         self.preview_source_dims = None;
         self.sync_audio_options(false, window, cx);
@@ -340,17 +334,20 @@ impl PickerModalState {
             return;
         }
         self.active_tab = tab;
-        self.selected_target = self
-            .filtered_sources()
-            .first()
-            .map(|s| s.target.clone());
+        let first_target = self.filtered_sources().next().map(|s| s.target.clone());
+        self.selected_target = first_target;
         self.preview_source_dims = None;
         self.sync_audio_options(true, window, cx);
         self.sync_resolution_options(window, cx);
         self.refresh_preview(cx);
     }
 
-    fn select_target(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_target(
+        &mut self,
+        target: CaptureTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_target = Some(target);
         self.preview_source_dims = None;
         self.sync_resolution_options(window, cx);
@@ -381,9 +378,7 @@ impl PickerModalState {
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let handle_opt = this
-                .read_with(cx, |modal, _| modal.window_handle)
-                .ok();
+            let handle_opt = this.read_with(cx, |modal, _| modal.window_handle).ok();
             let _ = this.update(cx, |modal, cx| {
                 if modal.preview_seq != seq {
                     return;
@@ -492,8 +487,6 @@ impl Render for PickerModalState {
         let accent = cx.theme().accent;
         let warning = hsla(0.11, 0.85, 0.55, 1.0);
 
-        let filtered: Vec<CaptureSourceInfo> =
-            self.filtered_sources().into_iter().cloned().collect();
         let selected = self.selected_target.clone();
         let has_wayland = self.has_wayland;
         let source_dims = self.selected_source_dims();
@@ -537,8 +530,8 @@ impl Render for PickerModalState {
             tabs = tabs.child(Tab::new().label(t!("picker.tab_system").into_owned()));
         }
 
-        let list_items: Vec<_> = filtered
-            .into_iter()
+        let list_items: Vec<_> = self
+            .filtered_sources()
             .enumerate()
             .map(|(ix, info)| {
                 let is_sel = selected.as_ref() == Some(&info.target);
@@ -763,12 +756,9 @@ impl Render for PickerModalState {
                                                     .min_w_0()
                                                     .overflow_hidden()
                                                     .gap_1()
-                                                    .child(
-                                                        div().text_xs().text_color(muted).child(
-                                                            t!("picker.resolution_label")
-                                                                .into_owned(),
-                                                        ),
-                                                    )
+                                                    .child(div().text_xs().text_color(muted).child(
+                                                        t!("picker.resolution_label").into_owned(),
+                                                    ))
                                                     .child(Select::new(&self.resolution_select)),
                                             )
                                             .child(
@@ -777,11 +767,9 @@ impl Render for PickerModalState {
                                                     .min_w_0()
                                                     .overflow_hidden()
                                                     .gap_1()
-                                                    .child(
-                                                        div().text_xs().text_color(muted).child(
-                                                            t!("picker.mode_label").into_owned(),
-                                                        ),
-                                                    )
+                                                    .child(div().text_xs().text_color(muted).child(
+                                                        t!("picker.mode_label").into_owned(),
+                                                    ))
                                                     .child(Select::new(&self.fps_select)),
                                             ),
                                     )
@@ -792,9 +780,10 @@ impl Render for PickerModalState {
                                             .overflow_hidden()
                                             .gap_1()
                                             .child(
-                                                div().text_xs().text_color(muted).child(
-                                                    t!("picker.audio_label").into_owned(),
-                                                ),
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(t!("picker.audio_label").into_owned()),
                                             )
                                             .child(Select::new(&self.audio_select)),
                                     ),

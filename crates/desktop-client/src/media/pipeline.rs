@@ -1,6 +1,8 @@
+//! Receive-side per-peer decode workers, `PeerVideoStore`, and local broadcast pipeline.
+
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -8,9 +10,9 @@ use dashmap::DashMap;
 use gpui_kit::RenderImage;
 use parking_lot::Mutex;
 use shared_protocol::{
-    sanitize_video_fps, vbr_bitrate_range, AudioCaptureMode, AudioPacketHeader, CaptureTarget,
-    PeerId, StreamConfig, StreamMetadata, ThrottleReason, VideoFrameHeader, AUDIO_FLAG_OPUS,
-    MAX_VIDEO_FRAME_BYTES, VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN,
+    AUDIO_FLAG_OPUS, AudioCaptureMode, AudioPacketHeader, CaptureTarget, MAX_VIDEO_FRAME_BYTES,
+    PeerId, StreamConfig, StreamMetadata, ThrottleReason, VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN,
+    VideoFrameHeader, sanitize_video_fps, vbr_bitrate_range,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -20,20 +22,25 @@ use crate::media::adaptive::{AdaptiveBitrateController, AdaptiveInputs};
 use crate::media::audio_out::{OpusAudioEncoder, PeerAudioMixer};
 use crate::media::default_os_audio_capturer;
 use crate::media::tile444::Tile444VideoDecoder;
-use crate::media::traits::{AudioCapturer, RawAudioFrame, RawVideoFrame, VideoCapturer};
+use crate::media::traits::{
+    AudioCapturer, MediaError, RawAudioFrame, RawVideoFrame, VideoCapturer,
+};
 use crate::media::video::{
-    create_best_video_encoder, rgba_to_bgra_in_place, H264VideoDecoder, NativeVideoCapturer,
+    H264VideoDecoder, NativeVideoCapturer, create_best_video_encoder, rgba_to_bgra_in_place,
 };
 use crate::net::{MediaSink, SfuClient};
 
 const DECODER_QUEUE_CAPACITY: usize = 4;
 
 /// Converts a tightly-packed BGRA8 buffer into a cached GPUI `RenderImage` without copying pixels.
+#[must_use]
 pub fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     if width == 0 || height == 0 {
         return None;
     }
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     if bgra.len() != expected {
         return None;
     }
@@ -45,28 +52,46 @@ pub fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Ar
 /// Decoded latest BGRA video frame ready for zero-copy GPUI `RenderImage` presentation.
 #[derive(Clone)]
 pub struct DecodedVideoFrame {
+    /// Decoded frame width in pixels.
     pub width: u32,
+    /// Decoded frame height in pixels.
     pub height: u32,
+    /// Byte length of the underlying tightly-packed BGRA pixel buffer.
     pub bgra_len: usize,
+    /// Pre-wrapped GPUI `RenderImage` ready for presentation.
     pub image: Option<Arc<RenderImage>>,
+    /// Monotonically increasing frame counter used to detect updates.
     pub generation: u64,
+    /// Source sequence number of the decoded frame.
     pub frame_id: u32,
+    /// Estimated receive/decode frame rate in FPS.
     pub fps_estimate: u32,
 }
 
 /// Live broadcast telemetry rendered in the UI stats overlay.
 #[derive(Debug, Clone, Default)]
 pub struct BroadcastStats {
+    /// Active encoder backend name (e.g. `OpenH264-CPU`, `Tiles-4:4:4`, `MF-H264-HW`).
     pub backend: String,
+    /// Current encoded frame width in pixels.
     pub width: u32,
+    /// Current encoded frame height in pixels.
     pub height: u32,
+    /// Measured encoded frame rate over the last second.
     pub encoded_fps: u32,
+    /// User-configured target frame rate.
     pub configured_fps: u32,
+    /// Effective frame rate cap from adaptive control.
     pub effective_fps: u32,
+    /// Current target average bitrate in kbps.
     pub target_bitrate_kbps: u32,
+    /// Active tier maximum bitrate in kbps.
     pub max_bitrate_kbps: u32,
+    /// Current active throttle reason.
     pub throttle_reason: ThrottleReason,
+    /// Total number of frames dropped due to backpressure or congestion.
     pub dropped_frames: u64,
+    /// Optional non-fatal capture or audio warning to surface in the UI.
     pub warning: Option<String>,
 }
 
@@ -88,10 +113,13 @@ impl Default for PeerVideoStore {
 }
 
 impl PeerVideoStore {
+    /// Creates an empty [`PeerVideoStore`].
+    #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
+    /// Stores the latest decoded BGRA frame for a remote `peer_id`.
     pub fn update_peer(
         &self,
         peer_id: PeerId,
@@ -120,6 +148,7 @@ impl PeerVideoStore {
         });
     }
 
+    /// Stores the latest locally captured BGRA preview frame.
     pub fn update_local_preview(&self, width: u32, height: u32, bgra: Vec<u8>, fps: u32) {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let bgra_len = bgra.len();
@@ -135,23 +164,30 @@ impl PeerVideoStore {
         });
     }
 
+    /// Clears any cached local preview frame.
     pub fn clear_local_preview(&self) {
         *self.local_preview.lock() = None;
     }
 
+    /// Removes the stored video slot for `peer_id`.
     pub fn remove_peer(&self, peer_id: PeerId) {
         self.peers.remove(&peer_id);
     }
 
+    /// Clears all stored remote peer frames and the local preview frame.
     pub fn clear_all(&self) {
         self.peers.clear();
         self.clear_local_preview();
     }
 
+    /// Returns a clone of the latest decoded frame for `peer_id`, if any.
+    #[must_use]
     pub fn latest_peer_frame(&self, peer_id: PeerId) -> Option<DecodedVideoFrame> {
         self.peers.get(&peer_id).and_then(|s| s.lock().clone())
     }
 
+    /// Returns the latest monotonic generation counter for `peer_id`, or `0` if absent.
+    #[must_use]
     pub fn latest_peer_generation(&self, peer_id: PeerId) -> u64 {
         self.peers
             .get(&peer_id)
@@ -159,35 +195,43 @@ impl PeerVideoStore {
             .unwrap_or(0)
     }
 
+    /// Returns a clone of the latest local preview frame, if any.
+    #[must_use]
     pub fn latest_local_preview(&self) -> Option<DecodedVideoFrame> {
         self.local_preview.lock().clone()
     }
 
+    /// Returns the latest monotonic generation counter for the local preview frame.
+    #[must_use]
     pub fn latest_local_generation(&self) -> u64 {
         self.local_preview
             .lock()
             .as_ref()
-            .map(|f| f.generation)
-            .unwrap_or(0)
+            .map_or(0, |f| f.generation)
     }
 }
+
+type FrameNotifier = Arc<dyn Fn() + Send + Sync>;
+type PeerFeedbackWindow = (u32, u32, Option<Instant>);
 
 struct PeerDecoderHandle {
     tx: mpsc::Sender<(VideoFrameHeader, Bytes)>,
     cancel: CancellationToken,
 }
 
-/// Manages bounded per-peer H.264 decoder workers and routes Opus audio into `PeerAudioMixer`.
+/// Manages bounded per-peer H.264 decoder workers and routes Opus audio into [`PeerAudioMixer`].
 pub struct PeerMediaReceiver {
     video_store: Arc<PeerVideoStore>,
     audio_mixer: PeerAudioMixer,
     decoders: Mutex<HashMap<PeerId, PeerDecoderHandle>>,
     sfu_handle: Mutex<Option<SfuClient>>,
-    on_frame_notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    feedback_state: Mutex<HashMap<PeerId, (u32, u32, Instant)>>,
+    on_frame_notify: Mutex<Option<FrameNotifier>>,
+    feedback_state: Mutex<HashMap<PeerId, PeerFeedbackWindow>>,
 }
 
 impl PeerMediaReceiver {
+    /// Creates a new [`PeerMediaReceiver`] writing decoded video to `video_store` and audio to `audio_mixer`.
+    #[must_use]
     pub fn new(video_store: Arc<PeerVideoStore>, audio_mixer: PeerAudioMixer) -> Arc<Self> {
         Arc::new(Self {
             video_store,
@@ -199,14 +243,17 @@ impl PeerMediaReceiver {
         })
     }
 
+    /// Attaches or detaches the active [`SfuClient`] used for keyframe and congestion feedback.
     pub fn attach_sfu(&self, sfu: Option<SfuClient>) {
         *self.sfu_handle.lock() = sfu;
     }
 
+    /// Registers a callback invoked whenever a new decoded video frame is stored.
     pub fn set_frame_notifier(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.on_frame_notify.lock() = Some(cb);
     }
 
+    /// Stops decoding and clears buffered media state for a single remote `peer_id`.
     pub fn stop_peer(&self, peer_id: PeerId) {
         if let Some(handle) = self.decoders.lock().remove(&peer_id) {
             handle.cancel.cancel();
@@ -215,6 +262,7 @@ impl PeerMediaReceiver {
         self.audio_mixer.remove_peer(peer_id);
     }
 
+    /// Stops all peer decoder workers and clears all video and audio buffers.
     pub fn stop_all(&self) {
         let mut guard = self.decoders.lock();
         for (_, handle) in guard.drain() {
@@ -246,7 +294,7 @@ impl PeerMediaReceiver {
                 let mut fps_frames = 0u32;
                 let mut current_fps = 0u32;
                 let mut needs_keyframe = false;
-                let mut last_decode_fb = Instant::now() - Duration::from_secs(1);
+                let mut last_decode_fb: Option<Instant> = None;
                 let mut pending_batch: Vec<(VideoFrameHeader, Bytes)> =
                     Vec::with_capacity(DECODER_QUEUE_CAPACITY + 1);
 
@@ -267,9 +315,8 @@ impl PeerMediaReceiver {
                         .rposition(|(h, _)| h.is_keyframe())
                         .unwrap_or(0);
 
-                    let latest_is_tile444 = pending_batch
-                        .last()
-                        .is_some_and(|(h, _)| h.is_tile_444());
+                    let latest_is_tile444 =
+                        pending_batch.last().is_some_and(|(h, _)| h.is_tile_444());
 
                     // For H.264 keep lowest-latency behavior (decode latest frame); for Tile444 apply
                     // sequential deltas after `start_idx` so no dirty tiles are skipped before keyframe.
@@ -316,14 +363,7 @@ impl PeerMediaReceiver {
                                     fps_frames = 0;
                                     fps_win_start = Instant::now();
                                 }
-                                store.update_peer(
-                                    peer_id,
-                                    w,
-                                    h,
-                                    bgra,
-                                    hdr.frame_seq,
-                                    current_fps,
-                                );
+                                store.update_peer(peer_id, w, h, bgra, hdr.frame_seq, current_fps);
                                 if let Some(cb) = &notifier {
                                     cb();
                                 }
@@ -341,8 +381,10 @@ impl PeerMediaReceiver {
                                         sfu.request_keyframe(peer_id);
                                     }
                                 }
-                                if last_decode_fb.elapsed() >= Duration::from_millis(500) {
-                                    last_decode_fb = Instant::now();
+                                if last_decode_fb
+                                    .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(500))
+                                {
+                                    last_decode_fb = Some(Instant::now());
                                     if let Some(sfu) = &sfu_for_kf {
                                         sfu.send_viewer_feedback(peer_id, 0, 1);
                                     }
@@ -366,31 +408,39 @@ impl PeerMediaReceiver {
 }
 
 impl PeerMediaReceiver {
-    fn note_viewer_drop_or_error(&self, broadcaster_id: PeerId, queue_drop: bool, decode_err: bool) {
+    fn note_viewer_drop_or_error(
+        &self,
+        broadcaster_id: PeerId,
+        queue_drop: bool,
+        decode_err: bool,
+    ) {
         let now = Instant::now();
         let mut to_send: Option<(u32, u32)> = None;
         {
             let mut guard = self.feedback_state.lock();
-            let entry = guard
-                .entry(broadcaster_id)
-                .or_insert_with(|| (0, 0, now - Duration::from_secs(1)));
+            let entry = guard.entry(broadcaster_id).or_insert_with(|| (0, 0, None));
             if queue_drop {
                 entry.0 = entry.0.saturating_add(1);
             }
             if decode_err {
                 entry.1 = entry.1.saturating_add(1);
             }
-            if (entry.0 > 0 || entry.1 > 1) && now.duration_since(entry.2) >= Duration::from_millis(500) {
+            if (entry.0 > 0 || entry.1 > 1)
+                && entry
+                    .2
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(500))
+            {
                 to_send = Some((entry.0, entry.1));
                 entry.0 = 0;
                 entry.1 = 0;
-                entry.2 = now;
+                entry.2 = Some(now);
             }
         }
         if let Some((q, d)) = to_send
-            && let Some(sfu) = self.sfu_handle.lock().as_ref() {
-                sfu.send_viewer_feedback(broadcaster_id, q, d);
-            }
+            && let Some(sfu) = self.sfu_handle.lock().as_ref()
+        {
+            sfu.send_viewer_feedback(broadcaster_id, q, d);
+        }
     }
 }
 
@@ -421,30 +471,40 @@ pub struct LocalBroadcastSession {
 }
 
 impl LocalBroadcastSession {
+    /// Starts a local screen and optional audio broadcast using platform-native capturers.
+    ///
+    /// # Errors
+    /// Returns [`MediaError`] if encoder initialization, capture startup, or thread spawning fails.
     pub fn start(
-        sfu: SfuClient,
-        config: StreamConfig,
-        video_store: Arc<PeerVideoStore>,
-        on_preview_notify: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> anyhow::Result<Self> {
+        sfu: &SfuClient,
+        config: &StreamConfig,
+        video_store: &Arc<PeerVideoStore>,
+        on_preview_notify: Option<FrameNotifier>,
+    ) -> Result<Self, MediaError> {
+        let video_cap: Arc<dyn VideoCapturer> = Arc::new(NativeVideoCapturer::new());
+        let audio_cap = default_os_audio_capturer();
         Self::start_with_capturers(
             sfu,
             config,
-            Arc::new(NativeVideoCapturer::new()),
-            default_os_audio_capturer(),
+            &video_cap,
+            &audio_cap,
             video_store,
             on_preview_notify,
         )
     }
 
+    /// Starts a local broadcast with explicitly injected video and audio capturers (used by tests).
+    ///
+    /// # Errors
+    /// Returns [`MediaError`] if encoder initialization, capture startup, or thread spawning fails.
     pub fn start_with_capturers(
-        sfu: SfuClient,
-        config: StreamConfig,
-        video_capturer: Arc<dyn VideoCapturer>,
-        audio_capturer: Arc<dyn AudioCapturer>,
-        video_store: Arc<PeerVideoStore>,
-        on_preview_notify: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> anyhow::Result<Self> {
+        sfu: &SfuClient,
+        config: &StreamConfig,
+        video_capturer: &Arc<dyn VideoCapturer>,
+        audio_capturer: &Arc<dyn AudioCapturer>,
+        video_store: &Arc<PeerVideoStore>,
+        on_preview_notify: Option<FrameNotifier>,
+    ) -> Result<Self, MediaError> {
         let cancel = CancellationToken::new();
         let preview_enabled = Arc::new(AtomicBool::new(false));
         let stopped_manually = Arc::new(AtomicBool::new(false));
@@ -473,7 +533,7 @@ impl LocalBroadcastSession {
 
         let encoder = create_best_video_encoder(clamped_fps, initial_bitrate, initial_max_bitrate)?;
         let backend_name = encoder.backend_name().to_string();
-        stats.lock().backend = backend_name.clone();
+        stats.lock().backend.clone_from(&backend_name);
 
         video_capturer.start_capture(
             config.target.clone(),
@@ -512,7 +572,7 @@ impl LocalBroadcastSession {
             tokio::spawn(async move {
                 while !cancel_w.is_cancelled() {
                     tokio::select! {
-                        _ = cancel_w.cancelled() => break,
+                        () = cancel_w.cancelled() => break,
                         maybe = warning_rx.recv() => {
                             let Some(w) = maybe else { break };
                             stats_w.lock().warning = Some(w);
@@ -528,7 +588,7 @@ impl LocalBroadcastSession {
             let sfu_v = sfu.clone();
             let seq_v = Arc::clone(&video_seq);
             let stats_v = Arc::clone(&stats);
-            let store_v = Arc::clone(&video_store);
+            let store_v = Arc::clone(video_store);
             let preview_enabled_v = Arc::clone(&preview_enabled);
             let stopped_manually_v = Arc::clone(&stopped_manually);
             let unexpected_stop_v = Arc::clone(&unexpected_stop_reason);
@@ -557,7 +617,7 @@ impl LocalBroadcastSession {
                     let mut frames_in_win = 0u32;
                     let mut last_stats_sync = Instant::now();
                     let mut last_encoded_at: Option<Instant> = None;
-                    let mut last_preview_update = Instant::now() - Duration::from_secs(1);
+                    let mut last_preview_update: Option<Instant> = None;
                     let mut pending_external_kf = false;
                     let mut pending_gop_recovery = false;
                     let mut dropped_frames: u64 = 0;
@@ -570,12 +630,14 @@ impl LocalBroadcastSession {
                             {
                                 let mut slot = unexpected_stop_v.lock();
                                 if slot.is_none() {
-                                    *slot = Some(stop_notice.to_string());
+                                    *slot = Some(stop_notice.clone());
                                 }
                                 drop(slot);
                                 cancel_v.cancel();
                                 sfu_v.stop_broadcast();
-                                info!("Broadcast terminated automatically after capture stream ended");
+                                info!(
+                                    "Broadcast terminated automatically after capture stream ended"
+                                );
                             }
                             break;
                         };
@@ -608,8 +670,10 @@ impl LocalBroadcastSession {
                                     frame.width,
                                     frame.height,
                                 ) {
-                                    let _ = encoder
-                                        .set_bitrate(controller.current_bps(), controller.vbr_max_bps());
+                                    let _ = encoder.set_bitrate(
+                                        controller.current_bps(),
+                                        controller.vbr_max_bps(),
+                                    );
                                 }
                                 let mut st = stats_v.lock();
                                 st.width = frame.width;
@@ -702,22 +766,15 @@ impl LocalBroadcastSession {
                                 }
                                 let packet = packet_buf.split().freeze();
 
-                                let frame_sent = match sfu_v.send_video_packet(packet, is_kf) {
-                                    Ok(true) => {
-                                        if pending_gop_recovery && is_kf {
-                                            pending_gop_recovery = false;
-                                        }
-                                        true
+                                let frame_sent = if sfu_v.send_video_packet(packet, is_kf) {
+                                    if pending_gop_recovery && is_kf {
+                                        pending_gop_recovery = false;
                                     }
-                                    Ok(false) => {
-                                        dropped_frames = dropped_frames.saturating_add(1);
-                                        pending_gop_recovery = true;
-                                        false
-                                    }
-                                    Err(err) => {
-                                        debug!("Video QUIC send stopped: {err}");
-                                        break;
-                                    }
+                                    true
+                                } else {
+                                    dropped_frames = dropped_frames.saturating_add(1);
+                                    pending_gop_recovery = true;
+                                    false
                                 };
 
                                 let telemetry_now = sfu_v.path_telemetry();
@@ -744,9 +801,11 @@ impl LocalBroadcastSession {
 
                                 // Update local preview at ~15fps max only when broadcaster opted in
                                 if preview_enabled_v.load(Ordering::Acquire)
-                                    && last_preview_update.elapsed() >= Duration::from_millis(66)
+                                    && last_preview_update.is_none_or(|prev| {
+                                        prev.elapsed() >= Duration::from_millis(66)
+                                    })
                                 {
-                                    last_preview_update = Instant::now();
+                                    last_preview_update = Some(Instant::now());
                                     let preview_bgra = if frame.is_bgra {
                                         frame.rgba.into_vec_or_clone()
                                     } else {
@@ -768,10 +827,10 @@ impl LocalBroadcastSession {
                                 frames_in_win += 1;
                                 let elapsed = fps_win.elapsed();
                                 if elapsed >= Duration::from_secs(1) {
-                                    let fps_now = ((f64::from(frames_in_win)
-                                        / elapsed.as_secs_f64())
-                                    .round() as u32)
-                                        .max(1);
+                                    let fps_now =
+                                        ((f64::from(frames_in_win) / elapsed.as_secs_f64()).round()
+                                            as u32)
+                                            .max(1);
                                     let mut st = stats_v.lock();
                                     st.width = frame.width;
                                     st.height = frame.height;
@@ -804,6 +863,9 @@ impl LocalBroadcastSession {
                     }
                     store_v.clear_local_preview();
                     info!("Local video encode worker stopped");
+                })
+                .map_err(|e| {
+                    MediaError::VideoCapture(format!("Failed spawning video encode worker: {e}"))
                 })?;
         }
 
@@ -811,7 +873,7 @@ impl LocalBroadcastSession {
         if has_audio {
             let cancel_a = cancel.clone();
             let sfu_a = sfu.clone();
-            let seq_a = Arc::clone(&audio_seq);
+            let seq_a = audio_seq;
             tokio::spawn(async move {
                 let mut encoder = match OpusAudioEncoder::new() {
                     Ok(e) => e,
@@ -823,7 +885,7 @@ impl LocalBroadcastSession {
                 let mut ts_ms = 0u32;
                 while !cancel_a.is_cancelled() {
                     tokio::select! {
-                        _ = cancel_a.cancelled() => break,
+                        () = cancel_a.cancelled() => break,
                         maybe = audio_rx.recv() => {
                             let Some(frame) = maybe else { break };
                             match encoder.encode_frame(&frame) {
@@ -857,18 +919,24 @@ impl LocalBroadcastSession {
         })
     }
 
+    /// Toggles publishing locally captured frames into [`PeerVideoStore`] for self-preview.
     pub fn set_local_preview_enabled(&self, enabled: bool) {
         self.preview_enabled.store(enabled, Ordering::Release);
     }
 
+    /// Returns a snapshot of current broadcast telemetry.
+    #[must_use]
     pub fn stats_snapshot(&self) -> BroadcastStats {
         self.stats.lock().clone()
     }
 
+    /// Returns the human-readable reason if capture ended unexpectedly.
+    #[must_use]
     pub fn unexpected_stop_reason(&self) -> Option<String> {
         self.unexpected_stop_reason.lock().clone()
     }
 
+    /// Cleanly cancels local capture/encoding workers and notifies the SFU to end the broadcast.
     pub fn stop(&self, sfu: &SfuClient) {
         self.stopped_manually.store(true, Ordering::Release);
         self.cancel.cancel();

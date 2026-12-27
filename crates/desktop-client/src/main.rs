@@ -1,9 +1,13 @@
+//! Native GPUI desktop client binary entrypoint for Screen Share.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
 use desktop_client::{config::AppConfig, ui::AppView};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
-use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
@@ -13,8 +17,10 @@ fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
         .map(|img| Arc::new(img.into_rgba8()))
 }
 
-fn main() {
+fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
+    // SAFETY: Setting per-monitor DPI awareness before any Win32 window is created is a safe
+    // process-wide Win32 API call that takes a predefined constant handle.
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -33,7 +39,7 @@ fn main() {
             .enable_all()
             .thread_name("sfu-tokio")
             .build()
-            .expect("failed to initialize Tokio runtime"),
+            .context("failed to initialize Tokio runtime")?,
     );
 
     let initial_config = AppConfig::load();
@@ -48,27 +54,29 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
-        gpui_kit::init(cx);
-        desktop_client::i18n::apply_locale(initial_locale);
-        Theme::change(initial_mode, None, cx);
+            gpui_kit::init(cx);
+            desktop_client::i18n::apply_locale(initial_locale);
+            Theme::change(initial_mode, None, cx);
 
-        let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            app_id: Some("com.screenshare.client".to_string()),
-            icon: load_window_icon(),
-            ..Default::default()
-        };
+            let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some("com.screenshare.client".to_string()),
+                icon: load_window_icon(),
+                ..Default::default()
+            };
 
-        let rt = Arc::clone(&tokio_rt);
-        let cfg = initial_config.clone();
-        if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
-            window.set_window_title("Screen Share");
-            cx.new(|cx| AppView::new(rt, cfg, window, cx))
-        }) {
-            tracing::error!("Failed to open main window: {err}");
-        }
-    });
+            let rt = Arc::clone(&tokio_rt);
+            let cfg = initial_config;
+            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title("Screen Share");
+                cx.new(|cx| AppView::new(rt, cfg, window, cx))
+            }) {
+                tracing::error!("Failed to open main window: {err}");
+            }
+        });
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -79,6 +87,6 @@ mod tests {
     fn test_load_window_icon_decodes_png() {
         let icon = load_window_icon().expect("embedded icon.png should decode");
         assert_eq!(icon.dimensions(), (256, 256));
-        assert!(!icon.as_raw().is_empty());
+        assert_ne!(icon.as_raw().as_slice(), &[] as &[u8]);
     }
 }

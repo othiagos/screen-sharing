@@ -1,7 +1,7 @@
 use crate::i18n::video_mode_label;
 use crate::ui::app_view::{AppView, StageLayout};
 use crate::ui::video_surface::{
-    VideoTileKey, VideoTileOptions, VideoTileStats, format_friendly_resolution,
+    VideoSlot, VideoTileKey, VideoTileOptions, VideoTileStats, format_friendly_resolution,
     friendly_throttle_message, is_significant_throttle, render_video_tile,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -85,19 +85,11 @@ fn tile_info(
             (label, img_arc, stats)
         }
         VideoTileKey::Remote(peer_id) => {
-            let nick = app
-                .peers
-                .iter()
-                .find(|p| p.peer_id == peer_id)
-                .map(|p| p.nickname.clone())
-                .unwrap_or_else(|| {
-                    t!(
-                        "stage.participant_fallback",
-                        id = &peer_id.to_string()[..6]
-                    )
-                    .into_owned()
-                });
-            let img_arc = app.video_slots.get(&peer_id).and_then(|s| s.image());
+            let nick = app.peers.iter().find(|p| p.peer_id == peer_id).map_or_else(
+                || t!("stage.participant_fallback", id = &peer_id.to_string()[..6]).into_owned(),
+                |p| p.nickname.clone(),
+            );
+            let img_arc = app.video_slots.get(&peer_id).and_then(VideoSlot::image);
             let frame_opt = app.video_store.latest_peer_frame(peer_id);
             let meta_opt = app
                 .peers
@@ -167,15 +159,17 @@ fn build_clickable_tile(
         cx,
     )
     .cursor_pointer()
-    .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-        if ev.click_count() >= 2 {
-            this.stage_layout = StageLayout::Focus(key);
-            this.toggle_fullscreen(window, cx);
-        } else if multi_tile {
-            this.stage_layout = StageLayout::Focus(key);
-            cx.notify();
-        }
-    }))
+    .on_click(
+        cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+            if ev.click_count() >= 2 {
+                this.stage_layout = StageLayout::Focus(key);
+                this.toggle_fullscreen(window, cx);
+            } else if multi_tile {
+                this.stage_layout = StageLayout::Focus(key);
+                cx.notify();
+            }
+        }),
+    )
 }
 
 pub fn render_stage(
@@ -241,10 +235,9 @@ pub fn render_stage(
                     )
                 })
                 .into_any_element();
-        } else {
-            app.apply_os_fullscreen(false, window);
-            app.is_fullscreen = false;
         }
+        app.apply_os_fullscreen(false, window);
+        app.is_fullscreen = false;
     }
 
     let (rtt_text, rtt_color) = match app.rtt_ms {
@@ -472,27 +465,25 @@ pub fn render_stage(
                     el.child(div().text_xs().text_color(muted).child(desc))
                 })
                 .when(!is_local && (is_live || is_sub), |el| {
-                    el.child(
-                        h_flex().gap_2().child(if is_sub {
-                            Button::new(("watch-btn", ix))
-                                .compact()
-                                .outline()
-                                .label(t!("stage.stop_watching").into_owned())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_peer_subscription(peer_id, false, window, cx);
-                                }))
-                                .into_any_element()
-                        } else {
-                            Button::new(("watch-btn", ix))
-                                .compact()
-                                .primary()
-                                .label(t!("stage.watch").into_owned())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_peer_subscription(peer_id, true, window, cx);
-                                }))
-                                .into_any_element()
-                        }),
-                    )
+                    el.child(h_flex().gap_2().child(if is_sub {
+                        Button::new(("watch-btn", ix))
+                            .compact()
+                            .outline()
+                            .label(t!("stage.stop_watching").into_owned())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_peer_subscription(peer_id, false, window, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        Button::new(("watch-btn", ix))
+                            .compact()
+                            .primary()
+                            .label(t!("stage.watch").into_owned())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_peer_subscription(peer_id, true, window, cx);
+                            }))
+                            .into_any_element()
+                    }))
                 })
                 .when(!is_local, |el| {
                     el.when_some(audio_state, |row, audio| {
@@ -513,7 +504,11 @@ pub fn render_stage(
                                             this.toggle_peer_mute(peer_id, cx);
                                         })),
                                 )
-                                .child(div().flex_1().child(Slider::new(&audio.slider).horizontal()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Slider::new(&audio.slider).horizontal()),
+                                )
                                 .child(
                                     div()
                                         .w(px(40.))
@@ -696,14 +691,8 @@ pub fn render_stage(
                     .copied()
                     .filter(|k| *k != focused_key)
                     .collect();
-                let main_tile = build_clickable_tile(
-                    app,
-                    focused_key,
-                    "focus-main",
-                    true,
-                    false,
-                    cx,
-                );
+                let main_tile =
+                    build_clickable_tile(app, focused_key, "focus-main", true, false, cx);
 
                 v_flex()
                     .size_full()
@@ -744,16 +733,9 @@ pub fn render_stage(
                     for chunk in stage_keys.chunks(2) {
                         let mut row = h_flex().flex_1().min_h_0().w_full().gap_3();
                         for key in chunk {
-                            row = row.child(
-                                div().flex_1().h_full().min_w_0().child(build_clickable_tile(
-                                    app,
-                                    *key,
-                                    "grid-cell",
-                                    false,
-                                    multi,
-                                    cx,
-                                )),
-                            );
+                            row = row.child(div().flex_1().h_full().min_w_0().child(
+                                build_clickable_tile(app, *key, "grid-cell", false, multi, cx),
+                            ));
                         }
                         rows = rows.child(row);
                     }
@@ -817,19 +799,14 @@ pub fn render_stage(
             )
         })
         .child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(sidebar)
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .p_3()
-                        .child(main_video_area),
-                ),
+            h_flex().flex_1().min_h_0().w_full().child(sidebar).child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .p_3()
+                    .child(main_video_area),
+            ),
         )
         .into_any_element()
 }

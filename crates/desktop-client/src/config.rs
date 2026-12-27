@@ -1,11 +1,39 @@
+//! Persistent user settings and Trust-On-First-Use (TOFU) TLS fingerprint storage.
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use shared_protocol::{normalize_fingerprint, TargetResolution};
+use shared_protocol::{TargetResolution, normalize_fingerprint};
+use thiserror::Error;
+
+/// Errors returned while loading or saving [`AppConfig`].
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Failed reading, creating directories, or writing a config file on disk.
+    #[error("Config I/O error at '{}': {source}", path.display())]
+    Io {
+        /// File or directory path involved in the failed I/O operation.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Failed parsing JSON contents from a config file.
+    #[error("Failed parsing config '{}': {source}", path.display())]
+    Parse {
+        /// Path of the malformed config file.
+        path: PathBuf,
+        /// Underlying JSON parser error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Failed serializing [`AppConfig`] to JSON.
+    #[error("Failed serializing config: {0}")]
+    Serialize(#[from] serde_json::Error),
+}
 
 fn default_server_addr() -> String {
     "127.0.0.1:4433".to_string()
@@ -26,20 +54,28 @@ fn default_true() -> bool {
 /// Persistent user configuration and TOFU certificate pins.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
+    /// Last connected SFU server address (`host:port`).
     #[serde(default = "default_server_addr")]
     pub server_addr: String,
+    /// Preferred participant display name.
     #[serde(default = "default_nickname")]
     pub nickname: String,
+    /// Optional shared server access token (`SFU_AUTH_TOKEN`).
     #[serde(default)]
     pub auth_token: Option<String>,
+    /// Map of normalized `host:port` keys to trusted uppercase hex SHA-256 fingerprints.
     #[serde(default)]
     pub trusted_fingerprints: HashMap<String, String>,
+    /// Preferred broadcast resolution preset.
     #[serde(default)]
     pub resolution: TargetResolution,
+    /// Preferred broadcast frame-rate preset (`5`, `15`, `30`, `60`).
     #[serde(default = "default_fps")]
     pub fps: u8,
+    /// Whether the dark UI theme is active.
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    /// Explicitly chosen UI locale tag (or `None` to follow OS locale).
     #[serde(default)]
     pub locale: Option<String>,
 }
@@ -61,6 +97,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     /// Returns the OS-appropriate config file path.
+    #[must_use]
     pub fn default_path() -> PathBuf {
         if let Some(dirs) = ProjectDirs::from("com", "ScreenShare", "ScreenShare") {
             return dirs.config_dir().join("config.json");
@@ -69,6 +106,7 @@ impl AppConfig {
     }
 
     /// Returns the previous pre-rebrand config path for transparent settings migration.
+    #[must_use]
     pub fn legacy_path() -> PathBuf {
         if let Some(dirs) = ProjectDirs::from("com", "ScreenSharing", "desktop-client") {
             return dirs.config_dir().join("config.json");
@@ -77,30 +115,42 @@ impl AppConfig {
     }
 
     /// Loads config from `primary`, migrating from `legacy` if `primary` does not yet exist.
+    #[must_use]
     pub fn load_with_migration(primary: &Path, legacy: &Path) -> Self {
         if primary.exists()
-            && let Ok(cfg) = Self::load_from(primary) {
-                return cfg;
-            }
+            && let Ok(cfg) = Self::load_from(primary)
+        {
+            return cfg;
+        }
         if legacy.exists()
-            && let Ok(cfg) = Self::load_from(legacy) {
-                let _ = cfg.save_to(primary);
-                return cfg;
-            }
+            && let Ok(cfg) = Self::load_from(legacy)
+        {
+            let _ = cfg.save_to(primary);
+            return cfg;
+        }
         Self::default()
     }
 
     /// Loads config from the default OS path (migrating legacy config if present).
+    #[must_use]
     pub fn load() -> Self {
         Self::load_with_migration(&Self::default_path(), &Self::legacy_path())
     }
 
     /// Loads config from an explicit file path.
-    pub fn load_from(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("Failed reading config {}", path.display()))?;
-        let mut cfg: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("Failed parsing config {}", path.display()))?;
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Io`] if reading fails or [`ConfigError::Parse`] if the file is not
+    /// valid JSON.
+    pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
+        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut cfg: Self = serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
         if ![5, 15, 30, 60].contains(&cfg.fps) {
             cfg.fps = 60;
         }
@@ -108,24 +158,36 @@ impl AppConfig {
     }
 
     /// Saves config to the default OS path.
-    pub fn save(&self) -> Result<()> {
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if directory creation, JSON serialization, or file write fails.
+    pub fn save(&self) -> Result<(), ConfigError> {
         self.save_to(&Self::default_path())
     }
 
-    /// Atomically persists config JSON to an explicit file path.
-    pub fn save_to(&self, path: &Path) -> Result<()> {
+    /// Persists config JSON to an explicit file path.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if directory creation, JSON serialization, or file write fails.
+    pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed creating config dir {}", parent.display()))?;
-            }
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)
-            .with_context(|| format!("Failed writing config {}", path.display()))?;
+        fs::write(path, json).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(())
     }
 
     /// Looks up a previously pinned SHA-256 certificate fingerprint for `server_addr`.
+    #[must_use]
     pub fn pinned_fingerprint(&self, server_addr: &str) -> Option<&str> {
         self.trusted_fingerprints
             .get(&server_key(server_addr))
@@ -198,7 +260,10 @@ mod tests {
 
         let migrated = AppConfig::load_with_migration(&primary, &legacy);
         assert_eq!(migrated, cfg);
-        assert!(primary.exists(), "migrated config should be persisted to new path");
+        assert!(
+            primary.exists(),
+            "migrated config should be persisted to new path"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

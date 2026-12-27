@@ -1,27 +1,41 @@
+//! Shared media capture/codec traits, pooled pixel buffers, and [`MediaError`].
+
 use std::ops::Deref;
 use std::sync::Arc;
 
 use bytes::BytesMut;
 use parking_lot::Mutex;
-use shared_protocol::{AudioCaptureMode, CaptureTarget, TargetResolution};
+use shared_protocol::{AudioCaptureMode, CaptureTarget, ProtocolError, TargetResolution};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MAX_POOLED_FRAME_BUFFERS: usize = 4;
 
+/// Errors returned by screen capture, audio capture/playback, and video/audio codecs.
 #[derive(Debug, Error)]
 pub enum MediaError {
+    /// Requested monitor or window no longer exists.
     #[error("Capture source not found: {0}")]
     SourceNotFound(String),
+    /// User cancelled an interactive OS capture picker (e.g. Wayland portal dialog).
+    #[error("Capture cancelled: {0}")]
+    Cancelled(String),
+    /// Screen or window video capture error.
     #[error("Video capture failed: {0}")]
     VideoCapture(String),
+    /// System or per-application audio capture error.
     #[error("Audio capture failed: {0}")]
     AudioCapture(String),
+    /// Video or audio encoder/decoder failure.
     #[error("Codec error: {0}")]
     Codec(String),
+    /// Local audio playback device or mixer error.
     #[error("Audio playback error: {0}")]
     AudioPlayback(String),
+    /// Wire protocol error while framing media packets.
+    #[error("Protocol framing error: {0}")]
+    Protocol(#[from] ProtocolError),
 }
 
 /// Thread-safe reusable pixel buffer pool to eliminate per-frame 8+ MB heap allocations.
@@ -31,11 +45,14 @@ pub struct FrameBufferPool {
 }
 
 impl FrameBufferPool {
+    /// Creates an empty [`FrameBufferPool`].
+    #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
     /// Takes a recycled buffer sized exactly to `len` (allocating only when empty or resized).
+    #[must_use]
     pub fn take_with_len(&self, len: usize) -> Vec<u8> {
         let mut guard = self.buffers.lock();
         if let Some(pos) = guard.iter().position(|b| b.len() == len) {
@@ -49,7 +66,8 @@ impl FrameBufferPool {
         vec![0u8; len]
     }
 
-    /// Wraps an owned `Vec<u8>` in a `SharedFrameBuffer` bound to this pool.
+    /// Wraps an owned `Vec<u8>` in a [`SharedFrameBuffer`] bound to this pool.
+    #[must_use]
     pub fn wrap(self: &Arc<Self>, buf: Vec<u8>) -> SharedFrameBuffer {
         SharedFrameBuffer {
             data: Some(Arc::new(buf)),
@@ -71,7 +89,7 @@ impl FrameBufferPool {
     }
 }
 
-/// Zero-copy shareable frame pixel buffer with automatic recycling back to `FrameBufferPool`.
+/// Zero-copy shareable frame pixel buffer with automatic recycling back to [`FrameBufferPool`].
 #[derive(Debug)]
 pub struct SharedFrameBuffer {
     data: Option<Arc<Vec<u8>>>,
@@ -79,6 +97,8 @@ pub struct SharedFrameBuffer {
 }
 
 impl SharedFrameBuffer {
+    /// Wraps an unpooled owned byte vector into a [`SharedFrameBuffer`].
+    #[must_use]
     pub fn from_vec(vec: Vec<u8>) -> Self {
         Self {
             data: Some(Arc::new(vec)),
@@ -86,12 +106,15 @@ impl SharedFrameBuffer {
         }
     }
 
+    /// Returns the underlying tightly-packed pixel slice.
     #[inline]
+    #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         self.data.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// Consumes this handle and returns an owned `Vec<u8>`, moving zero-copy if uniquely owned.
+    #[must_use]
     pub fn into_vec_or_clone(mut self) -> Vec<u8> {
         let _ = self.pool.take();
         match self.data.take() {
@@ -114,9 +137,10 @@ impl Clone for SharedFrameBuffer {
 impl Drop for SharedFrameBuffer {
     fn drop(&mut self) {
         if let (Some(arc), Some(pool)) = (self.data.take(), self.pool.take())
-            && let Ok(vec) = Arc::try_unwrap(arc) {
-                pool.recycle(vec);
-            }
+            && let Ok(vec) = Arc::try_unwrap(arc)
+        {
+            pool.recycle(vec);
+        }
     }
 }
 
@@ -142,35 +166,51 @@ impl From<Vec<u8>> for SharedFrameBuffer {
     }
 }
 
-/// Raw video frame produced by a `VideoCapturer` (RGBA or BGRA pixel order).
+/// Raw video frame produced by a [`VideoCapturer`] (RGBA or BGRA pixel order).
 #[derive(Debug, Clone)]
 pub struct RawVideoFrame {
+    /// Frame width in pixels.
     pub width: u32,
+    /// Frame height in pixels.
     pub height: u32,
+    /// Tightly-packed 4-bytes-per-pixel image buffer.
     pub rgba: SharedFrameBuffer,
+    /// `true` when pixels are in BGRA byte order, `false` for RGBA.
     pub is_bgra: bool,
+    /// Monotonic capture timestamp in microseconds.
     pub timestamp_us: u64,
 }
 
-/// 20ms stereo PCM frame at 48,000 Hz (960 samples per channel = 1,920 interleaved `f32` samples).
+/// 20 ms stereo PCM frame at 48,000 Hz (960 samples per channel = 1,920 interleaved `f32` samples).
 #[derive(Debug, Clone)]
 pub struct RawAudioFrame {
+    /// PCM sample rate in Hz (always [`Self::SAMPLE_RATE`]).
     pub sample_rate: u32,
+    /// Channel count (always [`Self::CHANNELS`]).
     pub channels: u16,
+    /// Interleaved `f32` PCM samples.
     pub samples: Vec<f32>,
 }
 
 impl RawAudioFrame {
+    /// Target Opus/PCM sample rate in Hz.
     pub const SAMPLE_RATE: u32 = 48_000;
+    /// Stereo channel count.
     pub const CHANNELS: u16 = 2;
+    /// Samples per channel in a 20 ms frame at 48 kHz.
     pub const SAMPLES_PER_CHANNEL_20MS: usize = 960;
+    /// Total interleaved `f32` samples per 20 ms stereo frame.
     pub const TOTAL_SAMPLES_20MS: usize =
         Self::SAMPLES_PER_CHANNEL_20MS * (Self::CHANNELS as usize);
 }
 
+/// Platform-agnostic video capture boundary (implemented by native OS capturers and test mocks).
 pub trait VideoCapturer: Send + Sync + 'static {
     /// Starts capturing frames at `fps` and `resolution`, sending scaled frames to `tx`
     /// until `cancel` is triggered.
+    ///
+    /// # Errors
+    /// Returns [`MediaError`] if the capture source cannot be opened or cancelled by the user.
     fn start_capture(
         &self,
         target: CaptureTarget,
@@ -181,9 +221,13 @@ pub trait VideoCapturer: Send + Sync + 'static {
     ) -> Result<(), MediaError>;
 }
 
+/// Platform-agnostic audio capture boundary (implemented by WASAPI/PipeWire capturers and mocks).
 pub trait AudioCapturer: Send + Sync + 'static {
-    /// Starts capturing 20ms 48kHz stereo PCM frames according to `mode`, sending them to `tx`
+    /// Starts capturing 20 ms 48 kHz stereo PCM frames according to `mode`, sending them to `tx`
     /// until `cancel` is triggered.
+    ///
+    /// # Errors
+    /// Returns [`MediaError`] if the capture thread or OS audio backend fails to start.
     fn start_capture(
         &self,
         mode: AudioCaptureMode,
@@ -192,6 +236,9 @@ pub trait AudioCapturer: Send + Sync + 'static {
     ) -> Result<(), MediaError>;
 
     /// Starts capturing audio and surfaces non-fatal fallback notices via `warning_tx`.
+    ///
+    /// # Errors
+    /// Returns [`MediaError`] if the capture thread or OS audio backend fails to start.
     fn start_capture_with_warnings(
         &self,
         mode: AudioCaptureMode,
@@ -203,16 +250,28 @@ pub trait AudioCapturer: Send + Sync + 'static {
     }
 }
 
-/// Uniform H.264 encoder interface implemented by hardware MFT and tuned OpenH264.
+/// Uniform video encoder interface implemented by hardware MFT, tuned `OpenH264`, and `Tile444`.
 pub trait VideoEncoder: Send + 'static {
-    /// Appends encoded H.264 Annex-B bytes directly into `out_annex_b` and returns `true` if IDR/keyframe.
+    /// Appends encoded bitstream bytes directly into `out_annex_b` and returns `true` if keyframe.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if pixel conversion or encoding fails.
     fn encode_frame_into(
         &mut self,
         frame: &RawVideoFrame,
         out_annex_b: &mut BytesMut,
     ) -> Result<bool, MediaError>;
+    /// Requests that the next encoded frame be emitted as an independently decodable keyframe.
     fn request_keyframe(&mut self);
+    /// Updates target and peak VBR bitrate ceilings in bits per second.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if the encoder rejects the bitrate update.
     fn set_bitrate(&mut self, target_bps: u32, max_bps: u32) -> Result<(), MediaError>;
+    /// Updates target frame rate in frames per second.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if the encoder rejects the frame-rate update.
     fn set_target_fps(&mut self, _fps: u8) -> Result<(), MediaError> {
         Ok(())
     }
@@ -220,15 +279,21 @@ pub trait VideoEncoder: Send + 'static {
     fn codec_flag(&self) -> u8 {
         shared_protocol::VIDEO_FLAG_H264
     }
+    /// Short identifier of the active encoder backend for telemetry and metadata.
     fn backend_name(&self) -> &'static str;
 }
 
 /// Uniform H.264 decoder outputting tightly-packed BGRA pixels for direct `RenderImage` upload.
 pub trait VideoDecoder: Send + 'static {
+    /// Decodes an Annex-B H.264 access unit into `(width, height, bgra_pixels)`.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if the bitstream is corrupted or cannot be decoded.
     fn decode_annex_b_bgra(
         &mut self,
         annex_b: &[u8],
     ) -> Result<Option<(u32, u32, Vec<u8>)>, MediaError>;
+    /// Short identifier of the decoder backend.
     fn backend_name(&self) -> &'static str;
 }
 

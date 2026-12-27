@@ -1,13 +1,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::TryInto;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use audiopus::{
+    Application, Bitrate, Channels, MutSignals, SampleRate,
     coder::{Decoder as OpusDecoder, Encoder as OpusEncoder},
     packet::Packet as OpusPacket,
-    Application, Bitrate, Channels, MutSignals, SampleRate,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
@@ -30,13 +30,14 @@ pub struct OpusAudioEncoder {
 }
 
 impl OpusAudioEncoder {
+    /// Initializes a 48 kHz stereo low-delay Opus encoder at 96 kbps.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if `libopus` encoder initialization fails.
     pub fn new() -> Result<Self, MediaError> {
-        let mut encoder = OpusEncoder::new(
-            SampleRate::Hz48000,
-            Channels::Stereo,
-            Application::LowDelay,
-        )
-        .map_err(|e| MediaError::Codec(format!("Opus encoder init failed: {e}")))?;
+        let mut encoder =
+            OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::LowDelay)
+                .map_err(|e| MediaError::Codec(format!("Opus encoder init failed: {e}")))?;
         let _ = encoder.set_bitrate(Bitrate::BitsPerSecond(96_000));
         Ok(Self {
             encoder,
@@ -44,7 +45,10 @@ impl OpusAudioEncoder {
         })
     }
 
-    /// Encodes a 20ms stereo 48kHz `RawAudioFrame` (1,920 interleaved `f32` samples) into Opus.
+    /// Encodes a 20 ms stereo 48 kHz `RawAudioFrame` (1,920 interleaved `f32` samples) into Opus.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if the sample length mismatches or Opus encoding fails.
     pub fn encode_frame(&mut self, frame: &RawAudioFrame) -> Result<Vec<u8>, MediaError> {
         if frame.samples.len() != FRAME_SAMPLES {
             return Err(MediaError::Codec(format!(
@@ -69,6 +73,10 @@ pub struct OpusAudioDecoder {
 }
 
 impl OpusAudioDecoder {
+    /// Initializes a 48 kHz stereo Opus decoder.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if `libopus` decoder initialization fails.
     pub fn new() -> Result<Self, MediaError> {
         let decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo)
             .map_err(|e| MediaError::Codec(format!("Opus decoder init failed: {e}")))?;
@@ -78,7 +86,10 @@ impl OpusAudioDecoder {
         })
     }
 
-    /// Decodes an Opus packet into 48kHz interleaved stereo `f32` PCM samples.
+    /// Decodes an Opus packet into 48 kHz interleaved stereo `f32` PCM samples.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if `packet_bytes` is empty or Opus decoding fails.
     pub fn decode_packet(&mut self, packet_bytes: &[u8]) -> Result<Vec<f32>, MediaError> {
         if packet_bytes.is_empty() {
             return Err(MediaError::Codec("Empty Opus packet".to_string()));
@@ -96,12 +107,15 @@ impl OpusAudioDecoder {
             .decode_float(Some(packet), signals, false)
             .map_err(|e| MediaError::Codec(format!("Opus decode_float failed: {e}")))?;
 
-        let total = (decoded_samples_per_ch * (RawAudioFrame::CHANNELS as usize))
-            .min(self.pcm_out.len());
+        let total =
+            (decoded_samples_per_ch * (RawAudioFrame::CHANNELS as usize)).min(self.pcm_out.len());
         Ok(self.pcm_out[..total].to_vec())
     }
 
-    /// Generates 20ms of Packet Loss Concealment (PLC) audio when a packet is dropped.
+    /// Generates 20 ms of Packet Loss Concealment (PLC) audio when a packet is dropped.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if Opus PLC generation fails.
     pub fn decode_plc(&mut self) -> Result<Vec<f32>, MediaError> {
         let signals: MutSignals<'_, f32> = (&mut self.pcm_out[..])
             .try_into()
@@ -112,8 +126,8 @@ impl OpusAudioDecoder {
             .decode_float(None, signals, false)
             .map_err(|e| MediaError::Codec(format!("Opus PLC decode_float failed: {e}")))?;
 
-        let total = (decoded_samples_per_ch * (RawAudioFrame::CHANNELS as usize))
-            .min(self.pcm_out.len());
+        let total =
+            (decoded_samples_per_ch * (RawAudioFrame::CHANNELS as usize)).min(self.pcm_out.len());
         Ok(self.pcm_out[..total].to_vec())
     }
 }
@@ -200,6 +214,7 @@ pub struct PeerAudioMixer {
 
 impl PeerAudioMixer {
     /// Creates an audio mixer that opens the OS output stream lazily on first incoming audio packet.
+    #[must_use]
     pub fn new(cancel: CancellationToken) -> Self {
         Self {
             state: Arc::new(Mutex::new(MixerState::default())),
@@ -208,29 +223,33 @@ impl PeerAudioMixer {
         }
     }
 
+    /// Sets per-peer output gain (`0.0..=2.0`) and persists it for future tracks of `peer_id`.
     pub fn set_peer_volume(&self, peer_id: PeerId, volume: f32) {
         let clamped = volume.clamp(0.0, 2.0);
         let mut st = self.state.lock();
-        let prev_muted = st.saved_prefs.get(&peer_id).map(|p| p.1).unwrap_or(false);
+        let prev_muted = st.saved_prefs.get(&peer_id).is_some_and(|p| p.1);
         st.saved_prefs.insert(peer_id, (clamped, prev_muted));
         if let Some(track) = st.tracks.get_mut(&peer_id) {
             track.volume = clamped;
         }
     }
 
+    /// Mutes or unmutes `peer_id` without disrupting jitter-buffer draining.
     pub fn set_peer_muted(&self, peer_id: PeerId, muted: bool) {
         let mut st = self.state.lock();
-        let prev_vol = st.saved_prefs.get(&peer_id).map(|p| p.0).unwrap_or(1.0);
+        let prev_vol = st.saved_prefs.get(&peer_id).map_or(1.0, |p| p.0);
         st.saved_prefs.insert(peer_id, (prev_vol, muted));
         if let Some(track) = st.tracks.get_mut(&peer_id) {
             track.muted = muted;
         }
     }
 
+    /// Removes a peer's jitter buffer and decoder state from the mixer.
     pub fn remove_peer(&self, peer_id: PeerId) {
         self.state.lock().tracks.remove(&peer_id);
     }
 
+    /// Clears all active peer audio tracks from the mixer.
     pub fn clear_all(&self) {
         self.state.lock().tracks.clear();
     }
@@ -244,7 +263,11 @@ impl PeerAudioMixer {
 
         let mut st = self.state.lock();
         if !st.tracks.contains_key(&peer_id) {
-            let (vol, muted) = st.saved_prefs.get(&peer_id).copied().unwrap_or((1.0, false));
+            let (vol, muted) = st
+                .saved_prefs
+                .get(&peer_id)
+                .copied()
+                .unwrap_or((1.0, false));
             match PeerAudioTrack::new(vol, muted) {
                 Ok(track) => {
                     st.tracks.insert(peer_id, track);
@@ -299,6 +322,7 @@ impl PeerAudioMixer {
     }
 
     /// Returns `(buffered_samples, primed, plc_generated, decoded_packets)` for `peer_id`.
+    #[must_use]
     pub fn peer_audio_stats(&self, peer_id: PeerId) -> Option<(usize, bool, u64, u64)> {
         self.state
             .lock()
@@ -309,6 +333,7 @@ impl PeerAudioMixer {
 
     /// Returns diagnostic buffered sample count and PLC frame count for `peer_id`.
     #[cfg(test)]
+    #[must_use]
     pub fn track_diagnostics(&self, peer_id: PeerId) -> Option<(usize, bool, u64)> {
         self.state
             .lock()
@@ -327,13 +352,13 @@ impl PeerAudioMixer {
             .name("cpal-audio-mixer".to_string())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_cpal_output_thread(mixer, cancel);
+                    run_cpal_output_thread(mixer, &cancel);
                 }));
             });
     }
 }
 
-fn run_cpal_output_thread(mixer: PeerAudioMixer, cancel: CancellationToken) {
+fn run_cpal_output_thread(mixer: PeerAudioMixer, cancel: &CancellationToken) {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
         debug!("No default audio output device available (headless environment)");
@@ -382,7 +407,7 @@ fn run_cpal_output_thread(mixer: PeerAudioMixer, cancel: CancellationToken) {
             }
 
             let frames = data.len() / out_channels.max(1);
-            let needed_stereo = ((frames as u64 * RawAudioFrame::SAMPLE_RATE as u64)
+            let needed_stereo = ((frames as u64 * u64::from(RawAudioFrame::SAMPLE_RATE))
                 / u64::from(src_rate.max(1))) as usize
                 * 2;
             let needed_stereo = (needed_stereo.max(frames * 2)) & !1;
@@ -399,7 +424,7 @@ fn run_cpal_output_thread(mixer: PeerAudioMixer, cancel: CancellationToken) {
                 let l = scratch_stereo.get(base).copied().unwrap_or(0.0);
                 let r = scratch_stereo.get(base + 1).copied().unwrap_or(l);
                 if out_channels == 1 {
-                    frame_out[0] = (l + r) * 0.5;
+                    frame_out[0] = f32::midpoint(l, r);
                 } else {
                     frame_out[0] = l;
                     frame_out[1] = r;
@@ -447,8 +472,8 @@ mod tests {
         let mut phase = 0.0f32;
         let raw_frame = MockAudioCapturer::generate_sine_frame(&mut phase, 440.0);
         let opus_packet = encoder.encode_frame(&raw_frame).expect("encode Opus");
-        let decoded = decoder.decode_packet(&opus_packet).expect("decode Opus");
-        assert_eq!(decoded.len(), FRAME_SAMPLES);
+        let decoded_pcm = decoder.decode_packet(&opus_packet).expect("decode Opus");
+        assert_eq!(decoded_pcm.len(), FRAME_SAMPLES);
 
         let plc = decoder.decode_plc().expect("decode PLC");
         assert_eq!(plc.len(), FRAME_SAMPLES);

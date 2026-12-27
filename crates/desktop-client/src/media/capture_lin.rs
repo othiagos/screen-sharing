@@ -1,3 +1,5 @@
+//! Linux Wayland XDG Desktop Portal `ScreenCast` + `PipeWire` video capturer.
+
 #![cfg(target_os = "linux")]
 
 use std::cell::RefCell;
@@ -6,8 +8,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, StartCastOptions};
 use ashpd::desktop::PersistMode;
+use ashpd::desktop::screencast::{
+    CursorMode, Screencast, SelectSourcesOptions, SourceType, StartCastOptions,
+};
 use fast_image_resize::Resizer;
 use pipewire as pw;
 use pw::{properties::properties, spa};
@@ -21,26 +25,34 @@ use tracing::{debug, info, warn};
 use crate::media::traits::{FrameBufferPool, MediaError, RawVideoFrame};
 use crate::media::video::scale_pixel_buffer_pooled;
 
-/// Opens an XDG Desktop Portal ScreenCast session and streams PipeWire video frames into `tx`.
+/// Opens an XDG Desktop Portal `ScreenCast` session and streams `PipeWire` video frames into `tx`.
+///
+/// # Errors
+/// Returns [`MediaError::Cancelled`] if the user dismisses the portal dialog, or
+/// [`MediaError::VideoCapture`] if portal negotiation or `PipeWire` startup fails.
 pub fn start_wayland_portal_capture(
     resolution: TargetResolution,
     fps: u8,
     tx: mpsc::Sender<RawVideoFrame>,
     cancel: CancellationToken,
 ) -> Result<(), MediaError> {
-    let handle = tokio::runtime::Handle::try_current()
-        .map_err(|_| MediaError::VideoCapture("Tokio runtime unavailable for Wayland portal".to_string()))?;
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+        MediaError::VideoCapture("Tokio runtime unavailable for Wayland portal".to_string())
+    })?;
 
     let (pw_fd, node_id) = handle.block_on(open_portal_screencast())?;
 
     std::thread::Builder::new()
         .name("pipewire-video-capture".to_string())
         .spawn(move || {
-            if let Err(err) = run_pipewire_video_loop(pw_fd, node_id, resolution, fps, tx, cancel) {
+            if let Err(err) = run_pipewire_video_loop(pw_fd, node_id, resolution, fps, tx, &cancel)
+            {
                 warn!("PipeWire video stream exited: {err}");
             }
         })
-        .map_err(|e| MediaError::VideoCapture(format!("Failed spawning PipeWire video thread: {e}")))?;
+        .map_err(|e| {
+            MediaError::VideoCapture(format!("Failed spawning PipeWire video thread: {e}"))
+        })?;
 
     Ok(())
 }
@@ -50,7 +62,7 @@ async fn open_portal_screencast() -> Result<(OwnedFd, u32), MediaError> {
         .await
         .map_err(|e| MediaError::VideoCapture(format!("XDG Screencast portal unavailable: {e}")))?;
     let session = proxy
-        .create_session(Default::default())
+        .create_session(ashpd::desktop::CreateSessionOptions::default())
         .await
         .map_err(|e| MediaError::VideoCapture(format!("Portal create_session failed: {e}")))?;
 
@@ -71,17 +83,28 @@ async fn open_portal_screencast() -> Result<(OwnedFd, u32), MediaError> {
         .await
         .map_err(|e| MediaError::VideoCapture(format!("Portal start failed: {e}")))?
         .response()
-        .map_err(|e| MediaError::VideoCapture(format!("Portal selection canceled or failed: {e}")))?;
+        .map_err(|e| {
+            if e.to_string().to_ascii_lowercase().contains("cancel") {
+                MediaError::Cancelled(format!("Portal selection cancelled: {e}"))
+            } else {
+                MediaError::VideoCapture(format!("Portal selection failed: {e}"))
+            }
+        })?;
 
     let stream = response
         .streams()
         .first()
-        .ok_or_else(|| MediaError::VideoCapture("Portal returned no PipeWire streams".to_string()))?;
+        .ok_or_else(|| MediaError::Cancelled("Portal returned no PipeWire streams".to_string()))?;
     let node_id = stream.pipe_wire_node_id();
     let pw_fd = proxy
-        .open_pipe_wire_remote(&session, Default::default())
+        .open_pipe_wire_remote(
+            &session,
+            ashpd::desktop::screencast::OpenPipeWireRemoteOptions::default(),
+        )
         .await
-        .map_err(|e| MediaError::VideoCapture(format!("Portal open_pipe_wire_remote failed: {e}")))?;
+        .map_err(|e| {
+            MediaError::VideoCapture(format!("Portal open_pipe_wire_remote failed: {e}"))
+        })?;
 
     info!(node_id, "Acquired Wayland/PipeWire screencast stream");
     Ok((pw_fd, node_id))
@@ -94,7 +117,7 @@ struct PwVideoState {
     stride_scratch: Vec<u8>,
     resolution: TargetResolution,
     min_interval: Duration,
-    last_sent: Instant,
+    last_sent: Option<Instant>,
     start: Instant,
     tx: mpsc::Sender<RawVideoFrame>,
     cancel: CancellationToken,
@@ -108,7 +131,7 @@ fn run_pipewire_video_loop(
     resolution: TargetResolution,
     fps: u8,
     tx: mpsc::Sender<RawVideoFrame>,
-    cancel: CancellationToken,
+    cancel: &CancellationToken,
 ) -> Result<(), MediaError> {
     pw::init();
 
@@ -136,7 +159,7 @@ fn run_pipewire_video_loop(
         stride_scratch: Vec::new(),
         resolution,
         min_interval: Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 60))),
-        last_sent: Instant::now() - Duration::from_secs(1),
+        last_sent: None,
         start: Instant::now(),
         tx,
         cancel: cancel.clone(),
@@ -149,7 +172,7 @@ fn run_pipewire_video_loop(
     let state_proc = Rc::clone(&state);
     let _listener = stream
         .add_local_listener_with_user_data(())
-        .state_changed(move |_, _, _, new| {
+        .state_changed(move |_, (), _, new| {
             let mut st = state_changed.borrow_mut();
             match new {
                 pw::stream::StreamState::Streaming => {
@@ -166,7 +189,7 @@ fn run_pipewire_video_loop(
                 _ => {}
             }
         })
-        .param_changed(move |_, _, id, param| {
+        .param_changed(move |_, (), id, param| {
             let Some(param) = param else { return };
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
@@ -182,7 +205,7 @@ fn run_pipewire_video_loop(
                 state_param.borrow_mut().format = Some(info);
             }
         })
-        .process(move |stream, _| {
+        .process(move |stream, ()| {
             let mut st = state_proc.borrow_mut();
             if st.cancel.is_cancelled() {
                 st.mainloop.quit();
@@ -207,7 +230,11 @@ fn run_pipewire_video_loop(
             }
 
             let now = Instant::now();
-            if now.duration_since(st.last_sent) < st.min_interval || st.tx.capacity() == 0 {
+            if st
+                .last_sent
+                .is_some_and(|prev| now.duration_since(prev) < st.min_interval)
+                || st.tx.capacity() == 0
+            {
                 return;
             }
 
@@ -255,7 +282,7 @@ fn run_pipewire_video_loop(
             };
 
             if let Ok((width, height, bytes)) = scaled {
-                st.last_sent = now;
+                st.last_sent = Some(now);
                 let frame = RawVideoFrame {
                     width,
                     height,
@@ -324,8 +351,9 @@ fn run_pipewire_video_loop(
     .map_err(|e| MediaError::VideoCapture(format!("PipeWire Pod serialize: {e:?}")))?
     .0
     .into_inner();
-    let mut params = [Pod::from_bytes(&pod_bytes)
-        .ok_or_else(|| MediaError::VideoCapture("Invalid PipeWire video format pod".to_string()))?];
+    let mut params = [Pod::from_bytes(&pod_bytes).ok_or_else(|| {
+        MediaError::VideoCapture("Invalid PipeWire video format pod".to_string())
+    })?];
 
     stream
         .connect(
@@ -338,12 +366,12 @@ fn run_pipewire_video_loop(
 
     let mainloop_timer = mainloop.clone();
     let cancel_timer = cancel.clone();
-    let _timer = mainloop.loop_().add_timer(move |_| {
+    let timer = mainloop.loop_().add_timer(move |_| {
         if cancel_timer.is_cancelled() {
             mainloop_timer.quit();
         }
     });
-    let _ = _timer.update_timer(
+    let _ = timer.update_timer(
         Some(Duration::from_millis(50)),
         Some(Duration::from_millis(50)),
     );

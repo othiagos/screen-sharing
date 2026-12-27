@@ -1,3 +1,5 @@
+//! Build script for the desktop client (i18n rerun tracking, NASM SIMD check, Windows icon).
+
 fn main() {
     println!("cargo:rerun-if-changed=locales");
     if let Ok(entries) = std::fs::read_dir("locales") {
@@ -27,8 +29,11 @@ fn main() {
 
     #[cfg(windows)]
     {
-        embed_resource::compile("icons/app.rc", embed_resource::NONE)
-            .manifest_optional()
-            .expect("failed to compile Windows icon resource");
+        if let Err(err) =
+            embed_resource::compile("icons/app.rc", embed_resource::NONE).manifest_optional()
+        {
+            eprintln!("failed to compile Windows icon resource: {err:?}");
+            std::process::exit(1);
+        }
     }
 }

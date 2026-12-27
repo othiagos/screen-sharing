@@ -1,5 +1,7 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+//! Concurrent room, peer, subscription, media forwarding, and viewer-congestion state for the SFU.
+
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -7,8 +9,8 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use shared_protocol::{
-    ControlErrorCode, PeerId, PeerInfo, RoomId, ServerControl, StreamMetadata, ThrottleReason,
-    MAX_ADAPTIVE_BITRATE_BPS, MIN_ADAPTIVE_BITRATE_BPS, SFU_MINORITY_FLOOR_BPS,
+    ControlErrorCode, MAX_ADAPTIVE_BITRATE_BPS, MIN_ADAPTIVE_BITRATE_BPS, PeerId, PeerInfo, RoomId,
+    SFU_MINORITY_FLOOR_BPS, ServerControl, StreamMetadata, ThrottleReason,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -24,25 +26,18 @@ const VIEWER_STABLE_BEFORE_PROBE: Duration = Duration::from_millis(2000);
 const HINT_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
-pub enum OutboundMedia {
-    Video {
-        broadcaster_id: PeerId,
-        is_keyframe: bool,
-        packet: Bytes,
-    },
-    Audio {
-        broadcaster_id: PeerId,
-        packet: Bytes,
-    },
+pub(crate) enum OutboundMedia {
+    Video { packet: Bytes },
+    Audio { packet: Bytes },
 }
 
 #[derive(Debug)]
-pub struct ViewerCongestionState {
-    pub suggested_bps: u32,
-    pub last_decrease_at: Option<Instant>,
-    pub last_increase_at: Option<Instant>,
-    pub last_congested_at: Option<Instant>,
-    pub clean_since: Option<Instant>,
+pub(crate) struct ViewerCongestionState {
+    pub(crate) suggested_bps: u32,
+    pub(crate) last_decrease_at: Option<Instant>,
+    pub(crate) last_increase_at: Option<Instant>,
+    pub(crate) last_congested_at: Option<Instant>,
+    pub(crate) clean_since: Option<Instant>,
 }
 
 impl Default for ViewerCongestionState {
@@ -72,13 +67,17 @@ impl ViewerCongestionState {
             }
         }
         let anchor = if self.suggested_bps == UNCONSTRAINED_BPS {
-            let measured = if stream_bps > 0 { stream_bps } else { 8_000_000 };
+            let measured = if stream_bps > 0 {
+                stream_bps
+            } else {
+                8_000_000
+            };
             measured.clamp(MIN_ADAPTIVE_BITRATE_BPS, MAX_ADAPTIVE_BITRATE_BPS)
         } else {
             self.suggested_bps
         };
         let factor = if severe { 0.68 } else { 0.80 };
-        let next = ((anchor as f64) * factor).round() as u32;
+        let next = (f64::from(anchor) * factor).round() as u32;
         let clamped = next.max(MIN_ADAPTIVE_BITRATE_BPS);
         let changed = clamped != self.suggested_bps;
         self.suggested_bps = clamped;
@@ -102,10 +101,11 @@ impl ViewerCongestionState {
             return false;
         }
         if let Some(prev) = self.last_increase_at
-            && now.duration_since(prev) < VIEWER_INCREASE_INTERVAL {
-                return false;
-            }
-        let next = ((self.suggested_bps as f64) * 1.15).round() as u32 + 150_000;
+            && now.duration_since(prev) < VIEWER_INCREASE_INTERVAL
+        {
+            return false;
+        }
+        let next = (f64::from(self.suggested_bps) * 1.15).round() as u32 + 150_000;
         let release_threshold = stream_bps.max(8_000_000).saturating_mul(5) / 4;
         self.last_increase_at = Some(now);
         if next >= release_threshold.min(20_000_000) {
@@ -119,15 +119,15 @@ impl ViewerCongestionState {
 }
 
 #[derive(Debug)]
-pub struct ViewerSubscription {
-    pub video: bool,
-    pub audio: bool,
-    pub awaiting_keyframe: AtomicBool,
-    pub congestion: Mutex<ViewerCongestionState>,
+pub(crate) struct ViewerSubscription {
+    pub(crate) video: bool,
+    pub(crate) audio: bool,
+    pub(crate) awaiting_keyframe: AtomicBool,
+    pub(crate) congestion: Mutex<ViewerCongestionState>,
 }
 
 impl ViewerSubscription {
-    pub fn new(video: bool, audio: bool) -> Self {
+    pub(crate) fn new(video: bool, audio: bool) -> Self {
         Self {
             video,
             audio,
@@ -173,14 +173,14 @@ impl BitrateMeter {
     }
 }
 
-pub struct ConnectedPeer {
-    pub peer_id: PeerId,
-    pub nickname: RwLock<String>,
-    pub control_tx: mpsc::UnboundedSender<ServerControl>,
-    pub video_tx: mpsc::Sender<OutboundMedia>,
-    pub audio_tx: mpsc::Sender<OutboundMedia>,
-    pub active_stream: RwLock<Option<StreamMetadata>>,
-    pub slow_outbound_flag: AtomicBool,
+pub(crate) struct ConnectedPeer {
+    pub(crate) peer_id: PeerId,
+    pub(crate) nickname: RwLock<String>,
+    pub(crate) control_tx: mpsc::UnboundedSender<ServerControl>,
+    pub(crate) video_tx: mpsc::Sender<OutboundMedia>,
+    pub(crate) audio_tx: mpsc::Sender<OutboundMedia>,
+    pub(crate) active_stream: RwLock<Option<StreamMetadata>>,
+    pub(crate) slow_outbound_flag: AtomicBool,
     measured_video_bps: AtomicU32,
     rate_meter: Mutex<BitrateMeter>,
     last_keyframe_req: Mutex<Option<Instant>>,
@@ -189,7 +189,7 @@ pub struct ConnectedPeer {
 }
 
 impl ConnectedPeer {
-    pub fn new(
+    pub(crate) fn new(
         peer_id: PeerId,
         nickname: String,
         control_tx: mpsc::UnboundedSender<ServerControl>,
@@ -217,7 +217,7 @@ impl ConnectedPeer {
         (peer, video_rx, audio_rx)
     }
 
-    pub fn to_peer_info(&self) -> PeerInfo {
+    pub(crate) fn to_peer_info(&self) -> PeerInfo {
         PeerInfo {
             peer_id: self.peer_id,
             nickname: self.nickname.read().clone(),
@@ -225,27 +225,28 @@ impl ConnectedPeer {
         }
     }
 
-    pub fn send_control(&self, msg: ServerControl) {
+    pub(crate) fn send_control(&self, msg: ServerControl) {
         let _ = self.control_tx.send(msg);
     }
 
-    pub fn try_request_keyframe(&self) {
+    pub(crate) fn try_request_keyframe(&self) {
         self.try_request_keyframe_with_cooldown(KEYFRAME_COOLDOWN);
     }
 
-    pub fn try_request_keyframe_with_cooldown(&self, cooldown: Duration) {
+    pub(crate) fn try_request_keyframe_with_cooldown(&self, cooldown: Duration) {
         let mut guard = self.last_keyframe_req.lock();
         let now = Instant::now();
         if let Some(prev) = *guard
-            && now.duration_since(prev) < cooldown {
-                return;
-            }
+            && now.duration_since(prev) < cooldown
+        {
+            return;
+        }
         *guard = Some(now);
         drop(guard);
         self.send_control(ServerControl::ForceKeyframe);
     }
 
-    pub fn record_inbound_video_bytes(&self, bytes: usize, now: Instant) -> u32 {
+    pub(crate) fn record_inbound_video_bytes(&self, bytes: usize, now: Instant) -> u32 {
         let bps = self.rate_meter.lock().record(bytes, now);
         if bps > 0 {
             self.measured_video_bps.store(bps, Ordering::Relaxed);
@@ -253,7 +254,7 @@ impl ConnectedPeer {
         self.measured_video_bps.load(Ordering::Relaxed)
     }
 
-    pub fn reset_broadcast_telemetry(&self) {
+    pub(crate) fn reset_broadcast_telemetry(&self) {
         self.measured_video_bps.store(0, Ordering::Relaxed);
         self.rate_meter.lock().reset();
         *self.severe_majority_since.lock() = None;
@@ -261,12 +262,12 @@ impl ConnectedPeer {
     }
 }
 
-pub struct RoomState {
-    pub room_id: RoomId,
+pub(crate) struct RoomState {
+    pub(crate) room_id: RoomId,
     password_hash: Option<[u8; 32]>,
-    pub peers: DashMap<PeerId, Arc<ConnectedPeer>>,
+    pub(crate) peers: DashMap<PeerId, Arc<ConnectedPeer>>,
     /// Maps `broadcaster_id` -> Map of `viewer_id` -> `ViewerSubscription`.
-    pub subscriptions: DashMap<PeerId, DashMap<PeerId, ViewerSubscription>>,
+    pub(crate) subscriptions: DashMap<PeerId, DashMap<PeerId, ViewerSubscription>>,
 }
 
 impl RoomState {
@@ -284,20 +285,19 @@ impl RoomState {
     }
 
     fn verify_password(&self, candidate: Option<&str>) -> bool {
-        match self.password_hash {
-            None => true,
-            Some(expected) => {
-                let provided = candidate.unwrap_or("").trim();
-                if provided.is_empty() {
-                    return false;
-                }
-                let actual = hash_room_password(&self.room_id, provided);
-                constant_time_eq(&expected, &actual)
-            }
+        let Some(expected) = self.password_hash else {
+            return true;
+        };
+        let provided = candidate.unwrap_or("").trim();
+        if provided.is_empty() {
+            return false;
         }
+        let actual = hash_room_password(&self.room_id, provided);
+        constant_time_eq(&expected, &actual)
     }
 }
 
+/// Shared runtime registry of authenticated peers, active rooms, and selective media forwarding.
 pub struct SfuState {
     auth_token: Option<String>,
     peers: DashMap<PeerId, Arc<ConnectedPeer>>,
@@ -306,6 +306,8 @@ pub struct SfuState {
 }
 
 impl SfuState {
+    /// Creates an empty [`SfuState`] with an optional shared access token (`SFU_AUTH_TOKEN`).
+    #[must_use]
     pub fn new(auth_token: Option<String>) -> Arc<Self> {
         let normalized = auth_token
             .map(|t| t.trim().to_string())
@@ -318,36 +320,49 @@ impl SfuState {
         })
     }
 
+    /// Validates a client's supplied `auth_token` in constant time when server auth is enabled.
+    #[must_use]
     pub fn verify_auth_token(&self, candidate: Option<&str>) -> bool {
-        match &self.auth_token {
-            None => true,
-            Some(expected) => {
-                let provided = candidate.unwrap_or("").trim();
-                constant_time_eq(expected.as_bytes(), provided.as_bytes())
-            }
-        }
+        let Some(expected) = &self.auth_token else {
+            return true;
+        };
+        let provided = candidate.unwrap_or("").trim();
+        constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 
-    pub fn register_peer(&self, peer: Arc<ConnectedPeer>) {
+    pub(crate) fn register_peer(&self, peer: Arc<ConnectedPeer>) {
         self.peers.insert(peer.peer_id, peer);
     }
 
+    /// Returns the number of currently active rooms.
+    #[must_use]
     pub fn active_room_count(&self) -> usize {
         self.rooms.len()
     }
 
+    /// Returns the number of currently connected peers.
+    #[must_use]
     pub fn active_peer_count(&self) -> usize {
         self.peers.len()
     }
 
-    pub fn create_room(&self, peer_id: PeerId, password: Option<&str>) -> Result<RoomId, (ControlErrorCode, String)> {
+    pub(crate) fn create_room(
+        &self,
+        peer_id: PeerId,
+        password: Option<&str>,
+    ) -> Result<RoomId, (ControlErrorCode, String)> {
         self.leave_current_room(peer_id);
 
         let peer = self
             .peers
             .get(&peer_id)
             .map(|p| Arc::clone(p.value()))
-            .ok_or_else(|| (ControlErrorCode::Internal, "Peer session not registered".to_string()))?;
+            .ok_or_else(|| {
+                (
+                    ControlErrorCode::Internal,
+                    "Peer session not registered".to_string(),
+                )
+            })?;
 
         let room_id = generate_short_room_id();
         let room = Arc::new(RoomState::new(room_id.clone(), password));
@@ -365,7 +380,7 @@ impl SfuState {
         Ok(room_id)
     }
 
-    pub fn join_room(
+    pub(crate) fn join_room(
         &self,
         room_id: &str,
         peer_id: PeerId,
@@ -403,7 +418,12 @@ impl SfuState {
             .peers
             .get(&peer_id)
             .map(|p| Arc::clone(p.value()))
-            .ok_or_else(|| (ControlErrorCode::Internal, "Peer session not registered".to_string()))?;
+            .ok_or_else(|| {
+                (
+                    ControlErrorCode::Internal,
+                    "Peer session not registered".to_string(),
+                )
+            })?;
 
         let existing_peers: Vec<PeerInfo> = room
             .peers
@@ -413,7 +433,7 @@ impl SfuState {
             .collect();
 
         let new_peer_info = peer.to_peer_info();
-        for existing in room.peers.iter() {
+        for existing in &room.peers {
             if *existing.key() != peer_id {
                 existing.value().send_control(ServerControl::PeerJoined {
                     peer: new_peer_info.clone(),
@@ -433,7 +453,7 @@ impl SfuState {
         Ok(())
     }
 
-    pub fn leave_current_room(&self, peer_id: PeerId) {
+    pub(crate) fn leave_current_room(&self, peer_id: PeerId) {
         let Some((_, room_id)) = self.peer_rooms.remove(&peer_id) else {
             return;
         };
@@ -460,8 +480,10 @@ impl SfuState {
             Self::recompute_broadcaster_hint(&room, broadcaster_id, now);
         }
 
-        for other in room.peers.iter() {
-            other.value().send_control(ServerControl::PeerLeft { peer_id });
+        for other in &room.peers {
+            other
+                .value()
+                .send_control(ServerControl::PeerLeft { peer_id });
         }
 
         if room.peers.is_empty() {
@@ -469,46 +491,45 @@ impl SfuState {
         }
     }
 
-    pub fn remove_peer(&self, peer_id: PeerId) {
+    pub(crate) fn remove_peer(&self, peer_id: PeerId) {
         self.leave_current_room(peer_id);
         self.peers.remove(&peer_id);
     }
 
-    pub fn set_broadcast(&self, peer_id: PeerId, metadata: Option<StreamMetadata>) {
+    pub(crate) fn set_broadcast(&self, peer_id: PeerId, metadata: Option<StreamMetadata>) {
         let Some(room) = self.room_for_peer(peer_id) else {
             return;
         };
 
         if let Some(peer) = room.peers.get(&peer_id) {
-            *peer.active_stream.write() = metadata.clone();
+            peer.active_stream.write().clone_from(&metadata);
             peer.reset_broadcast_telemetry();
         }
 
-        match metadata {
-            Some(meta) => {
-                for entry in room.peers.iter() {
-                    if *entry.key() != peer_id {
-                        entry.value().send_control(ServerControl::PeerStreamStarted {
+        if let Some(meta) = metadata {
+            for entry in &room.peers {
+                if *entry.key() != peer_id {
+                    entry
+                        .value()
+                        .send_control(ServerControl::PeerStreamStarted {
                             peer_id,
                             metadata: meta.clone(),
                         });
-                    }
                 }
             }
-            None => {
-                room.subscriptions.remove(&peer_id);
-                for entry in room.peers.iter() {
-                    if *entry.key() != peer_id {
-                        entry
-                            .value()
-                            .send_control(ServerControl::PeerStreamStopped { peer_id });
-                    }
+        } else {
+            room.subscriptions.remove(&peer_id);
+            for entry in &room.peers {
+                if *entry.key() != peer_id {
+                    entry
+                        .value()
+                        .send_control(ServerControl::PeerStreamStopped { peer_id });
                 }
             }
         }
     }
 
-    pub fn set_subscription(
+    pub(crate) fn set_subscription(
         &self,
         viewer_id: PeerId,
         broadcaster_id: PeerId,
@@ -533,10 +554,7 @@ impl SfuState {
             return;
         }
 
-        let subs = room
-            .subscriptions
-            .entry(broadcaster_id)
-            .or_default();
+        let subs = room.subscriptions.entry(broadcaster_id).or_default();
         subs.insert(viewer_id, ViewerSubscription::new(video, audio));
         drop(subs);
 
@@ -549,16 +567,16 @@ impl SfuState {
         }
     }
 
-    pub fn request_keyframe(&self, requester_id: PeerId, broadcaster_id: PeerId) {
+    pub(crate) fn request_keyframe(&self, requester_id: PeerId, broadcaster_id: PeerId) {
         let Some(room) = self.room_for_peer(requester_id) else {
             return;
         };
         if let Some(broadcaster) = room.peers.get(&broadcaster_id) {
             broadcaster.try_request_keyframe();
-        };
+        }
     }
 
-    pub fn report_viewer_feedback(
+    pub(crate) fn report_viewer_feedback(
         &self,
         viewer_id: PeerId,
         broadcaster_id: PeerId,
@@ -574,29 +592,28 @@ impl SfuState {
         let stream_bps = room
             .peers
             .get(&broadcaster_id)
-            .map(|b| b.measured_video_bps.load(Ordering::Relaxed))
-            .unwrap_or(0);
+            .map_or(0, |b| b.measured_video_bps.load(Ordering::Relaxed));
         let now = Instant::now();
         let severe = queue_drops > 0;
-        let updated = if let Some(subs) = room.subscriptions.get(&broadcaster_id) {
-            if let Some(sub) = subs.get(&viewer_id) {
-                if sub.video {
-                    sub.congestion.lock().note_congestion(stream_bps, severe, now)
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let updated = room
+            .subscriptions
+            .get(&broadcaster_id)
+            .and_then(|subs| {
+                subs.get(&viewer_id).map(|sub| {
+                    sub.video
+                        && sub
+                            .congestion
+                            .lock()
+                            .note_congestion(stream_bps, severe, now)
+                })
+            })
+            .unwrap_or(false);
         if updated {
             Self::recompute_broadcaster_hint(&room, broadcaster_id, now);
         }
     }
 
-    pub fn evaluate_viewer_link(
+    pub(crate) fn evaluate_viewer_link(
         &self,
         viewer_id: PeerId,
         path_congested: bool,
@@ -627,26 +644,26 @@ impl SfuState {
             let stream_bps = room
                 .peers
                 .get(&broadcaster_id)
-                .map(|b| b.measured_video_bps.load(Ordering::Relaxed))
-                .unwrap_or(0);
+                .map_or(0, |b| b.measured_video_bps.load(Ordering::Relaxed));
             let mut changed = false;
             if let Some(subs) = room.subscriptions.get(&broadcaster_id)
                 && let Some(sub) = subs.get(&viewer_id)
-                    && sub.video {
-                        let mut cg = sub.congestion.lock();
-                        changed = if congested {
-                            cg.note_congestion(stream_bps, severe, now)
-                        } else {
-                            cg.note_clean(stream_bps, now)
-                        };
-                    }
+                && sub.video
+            {
+                let mut cg = sub.congestion.lock();
+                changed = if congested {
+                    cg.note_congestion(stream_bps, severe, now)
+                } else {
+                    cg.note_clean(stream_bps, now)
+                };
+            }
             if changed || Self::should_send_keepalive_hint(&room, broadcaster_id, now) {
                 Self::recompute_broadcaster_hint(&room, broadcaster_id, now);
             }
         }
     }
 
-    pub fn forward_video(&self, broadcaster_id: PeerId, is_keyframe: bool, packet: Bytes) {
+    pub(crate) fn forward_video(&self, broadcaster_id: PeerId, is_keyframe: bool, packet: &Bytes) {
         let Some(room) = self.room_for_peer(broadcaster_id) else {
             return;
         };
@@ -654,8 +671,7 @@ impl SfuState {
         let stream_bps = room
             .peers
             .get(&broadcaster_id)
-            .map(|b| b.record_inbound_video_bytes(packet.len(), now))
-            .unwrap_or(0);
+            .map_or(0, |b| b.record_inbound_video_bytes(packet.len(), now));
 
         let Some(subs) = room.subscriptions.get(&broadcaster_id) else {
             return;
@@ -679,8 +695,6 @@ impl SfuState {
                 continue;
             };
             let msg = OutboundMedia::Video {
-                broadcaster_id,
-                is_keyframe,
                 packet: packet.clone(),
             };
             match viewer.video_tx.try_send(msg) {
@@ -701,7 +715,8 @@ impl SfuState {
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     sub.awaiting_keyframe.store(true, Ordering::Release);
                     full_drops += 1;
-                    updated_congestion |= sub.congestion.lock().note_congestion(stream_bps, true, now);
+                    updated_congestion |=
+                        sub.congestion.lock().note_congestion(stream_bps, true, now);
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
@@ -709,16 +724,17 @@ impl SfuState {
         drop(subs);
 
         if full_drops > 0
-            && let Some(broadcaster) = room.peers.get(&broadcaster_id) {
-                let majority_dropping =
-                    total_video_viewers <= 1 || (full_drops * 2) > total_video_viewers;
-                let cooldown = if majority_dropping {
-                    KEYFRAME_COOLDOWN
-                } else {
-                    OUTLIER_KEYFRAME_COOLDOWN
-                };
-                broadcaster.try_request_keyframe_with_cooldown(cooldown);
-            }
+            && let Some(broadcaster) = room.peers.get(&broadcaster_id)
+        {
+            let majority_dropping =
+                total_video_viewers <= 1 || (full_drops * 2) > total_video_viewers;
+            let cooldown = if majority_dropping {
+                KEYFRAME_COOLDOWN
+            } else {
+                OUTLIER_KEYFRAME_COOLDOWN
+            };
+            broadcaster.try_request_keyframe_with_cooldown(cooldown);
+        }
 
         if updated_congestion {
             Self::recompute_broadcaster_hint(&room, broadcaster_id, now);
@@ -738,7 +754,11 @@ impl SfuState {
     }
 
     fn recompute_broadcaster_hint(room: &RoomState, broadcaster_id: PeerId, now: Instant) {
-        let Some(broadcaster) = room.peers.get(&broadcaster_id).map(|b| Arc::clone(b.value())) else {
+        let Some(broadcaster) = room
+            .peers
+            .get(&broadcaster_id)
+            .map(|b| Arc::clone(b.value()))
+        else {
             return;
         };
 
@@ -765,36 +785,36 @@ impl SfuState {
             }
         }
 
-        let (target_max_bps, min_fps_cap, congestion_source) =
-            if total_viewers == 0 || congested_viewers == 0 {
-                *broadcaster.severe_majority_since.lock() = None;
-                (None, None, ThrottleReason::None)
-            } else {
-                let majority_congested =
-                    total_viewers == 1 || (congested_viewers * 2) > total_viewers;
-                if !majority_congested {
-                    *broadcaster.severe_majority_since.lock() = None;
-                    let safe_floor = min_viewer_bps.max(SFU_MINORITY_FLOOR_BPS);
-                    (Some(safe_floor), None, ThrottleReason::Viewer)
-                } else {
-                    let extreme_floor = min_viewer_bps.max(MIN_ADAPTIVE_BITRATE_BPS);
-                    let majority_at_floor =
-                        total_viewers == 1 || (at_floor_viewers * 2) > total_viewers;
-                    let fps_cap = if majority_at_floor {
-                        let mut severe_since = broadcaster.severe_majority_since.lock();
-                        let start = *severe_since.get_or_insert(now);
-                        if now.duration_since(start) >= Duration::from_secs(2) {
-                            Some(30)
-                        } else {
-                            None
-                        }
+        let (target_max_bps, min_fps_cap, congestion_source) = if total_viewers == 0
+            || congested_viewers == 0
+        {
+            *broadcaster.severe_majority_since.lock() = None;
+            (None, None, ThrottleReason::None)
+        } else {
+            let majority_congested = total_viewers == 1 || (congested_viewers * 2) > total_viewers;
+            if majority_congested {
+                let extreme_floor = min_viewer_bps.max(MIN_ADAPTIVE_BITRATE_BPS);
+                let majority_at_floor =
+                    total_viewers == 1 || (at_floor_viewers * 2) > total_viewers;
+                let fps_cap = if majority_at_floor {
+                    let mut severe_since = broadcaster.severe_majority_since.lock();
+                    let start = *severe_since.get_or_insert(now);
+                    if now.duration_since(start) >= Duration::from_secs(2) {
+                        Some(30)
                     } else {
-                        *broadcaster.severe_majority_since.lock() = None;
                         None
-                    };
-                    (Some(extreme_floor), fps_cap, ThrottleReason::Viewer)
-                }
-            };
+                    }
+                } else {
+                    *broadcaster.severe_majority_since.lock() = None;
+                    None
+                };
+                (Some(extreme_floor), fps_cap, ThrottleReason::Viewer)
+            } else {
+                *broadcaster.severe_majority_since.lock() = None;
+                let safe_floor = min_viewer_bps.max(SFU_MINORITY_FLOOR_BPS);
+                (Some(safe_floor), None, ThrottleReason::Viewer)
+            }
+        };
 
         let mut last_hint = broadcaster.last_sent_hint.lock();
         let should_send = match *last_hint {
@@ -805,7 +825,7 @@ impl SfuState {
                 {
                     true
                 } else if let (Some(a), Some(b)) = (prev.target_max_bps, target_max_bps) {
-                    let diff = (a as i64 - b as i64).unsigned_abs();
+                    let diff = (i64::from(a) - i64::from(b)).unsigned_abs();
                     diff * 10 >= u64::from(a.max(1))
                         || now.duration_since(prev.sent_at) >= HINT_KEEPALIVE_INTERVAL
                 } else {
@@ -830,7 +850,7 @@ impl SfuState {
         }
     }
 
-    pub fn forward_audio(&self, broadcaster_id: PeerId, packet: Bytes) {
+    pub(crate) fn forward_audio(&self, broadcaster_id: PeerId, packet: &Bytes) {
         let Some(room) = self.room_for_peer(broadcaster_id) else {
             return;
         };
@@ -846,7 +866,6 @@ impl SfuState {
             }
             if let Some(viewer) = room.peers.get(&viewer_id) {
                 let _ = viewer.audio_tx.try_send(OutboundMedia::Audio {
-                    broadcaster_id,
                     packet: packet.clone(),
                 });
             }
@@ -887,87 +906,157 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_minority_vs_majority_viewer_congestion_aggregation() {
-        let state = SfuState::new(None);
-        let broadcaster_id = Uuid::new_v4();
-        let v1_id = Uuid::new_v4();
-        let v2_id = Uuid::new_v4();
-        let v3_id = Uuid::new_v4();
+    mod congestion_aggregation {
+        use super::*;
 
-        let (b_ctrl_tx, mut b_ctrl_rx) = mpsc::unbounded_channel();
-        let (b_peer, _b_vrx, _b_arx) = ConnectedPeer::new(broadcaster_id, "Host".into(), b_ctrl_tx);
-        state.register_peer(Arc::new(b_peer));
-
-        let (v1_tx, _v1_vrx, _v1_arx) = ConnectedPeer::new(v1_id, "V1".into(), mpsc::unbounded_channel().0);
-        let (v2_tx, _v2_vrx, _v2_arx) = ConnectedPeer::new(v2_id, "V2".into(), mpsc::unbounded_channel().0);
-        let (v3_tx, _v3_vrx, _v3_arx) = ConnectedPeer::new(v3_id, "V3".into(), mpsc::unbounded_channel().0);
-        state.register_peer(Arc::new(v1_tx));
-        state.register_peer(Arc::new(v2_tx));
-        state.register_peer(Arc::new(v3_tx));
-
-        let room_id = state.create_room(broadcaster_id, None).expect("create room");
-        state.join_room(&room_id, v1_id, None).expect("join v1");
-        state.join_room(&room_id, v2_id, None).expect("join v2");
-        state.join_room(&room_id, v3_id, None).expect("join v3");
-        while b_ctrl_rx.try_recv().is_ok() {}
-
-        state.set_subscription(v1_id, broadcaster_id, true, false);
-        state.set_subscription(v2_id, broadcaster_id, true, false);
-        state.set_subscription(v3_id, broadcaster_id, true, false);
-
-        // Drive viewer 1 (minority: 1 of 3) below 1 Mbps -> broadcaster hint must stay >= 1 Mbps
-        let room = state.room_for_peer(broadcaster_id).expect("room");
-        let base = Instant::now();
-        if let Some(subs) = room.subscriptions.get(&broadcaster_id) {
-            let sub1 = subs.get(&v1_id).expect("sub1");
-            let mut cg = sub1.congestion.lock();
-            for step in 0..10 {
-                cg.note_congestion(10_000_000, true, base + Duration::from_secs(step));
-            }
-            assert_eq!(cg.suggested_bps, MIN_ADAPTIVE_BITRATE_BPS);
+        struct ThreeViewerFixture {
+            state: Arc<SfuState>,
+            broadcaster_id: PeerId,
+            viewers: [PeerId; 3],
+            broadcaster_ctrl_rx: mpsc::UnboundedReceiver<ServerControl>,
         }
-        SfuState::recompute_broadcaster_hint(&room, broadcaster_id, base + Duration::from_secs(10));
-        let mut latest_hint = None;
-        while let Ok(msg) = b_ctrl_rx.try_recv() {
-            if let ServerControl::BitrateHint { target_max_bps, min_fps_cap, congestion_source } = msg {
-                latest_hint = Some((target_max_bps, min_fps_cap, congestion_source));
-            }
-        }
-        assert_eq!(
-            latest_hint,
-            Some((Some(SFU_MINORITY_FLOOR_BPS), None, ThrottleReason::Viewer))
-        );
 
-        // Now viewer 2 also drops to floor (2 of 3 = majority) -> allows 400 kbps & FPS cap after 2s
-        if let Some(subs) = room.subscriptions.get(&broadcaster_id) {
-            let sub2 = subs.get(&v2_id).expect("sub2");
-            let mut cg = sub2.congestion.lock();
-            for step in 0..10 {
-                cg.note_congestion(10_000_000, true, base + Duration::from_secs(12 + step));
-            }
-        }
-        SfuState::recompute_broadcaster_hint(&room, broadcaster_id, base + Duration::from_secs(22));
-        SfuState::recompute_broadcaster_hint(&room, broadcaster_id, base + Duration::from_secs(25));
-        SfuState::recompute_broadcaster_hint(&room, broadcaster_id, base + Duration::from_secs(30));
-        while let Ok(msg) = b_ctrl_rx.try_recv() {
-            if let ServerControl::BitrateHint { target_max_bps, min_fps_cap, congestion_source } = msg {
-                latest_hint = Some((target_max_bps, min_fps_cap, congestion_source));
-            }
-        }
-        assert_eq!(
-            latest_hint,
-            Some((Some(MIN_ADAPTIVE_BITRATE_BPS), Some(30), ThrottleReason::Viewer))
-        );
+        impl ThreeViewerFixture {
+            fn setup() -> Self {
+                let state = SfuState::new(None);
+                let broadcaster_id = Uuid::new_v4();
+                let viewers = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
 
-        // Unsubscribing both congested viewers immediately lifts throttling
-        state.set_subscription(v1_id, broadcaster_id, false, false);
-        state.set_subscription(v2_id, broadcaster_id, false, false);
-        while let Ok(msg) = b_ctrl_rx.try_recv() {
-            if let ServerControl::BitrateHint { target_max_bps, min_fps_cap, congestion_source } = msg {
-                latest_hint = Some((target_max_bps, min_fps_cap, congestion_source));
+                let (b_ctrl_tx, mut broadcaster_ctrl_rx) = mpsc::unbounded_channel();
+                let (b_peer, _, _) = ConnectedPeer::new(broadcaster_id, "Host".into(), b_ctrl_tx);
+                state.register_peer(Arc::new(b_peer));
+
+                for (idx, viewer_id) in viewers.iter().copied().enumerate() {
+                    let (peer, _, _) = ConnectedPeer::new(
+                        viewer_id,
+                        format!("V{}", idx + 1),
+                        mpsc::unbounded_channel().0,
+                    );
+                    state.register_peer(Arc::new(peer));
+                }
+
+                let room_id = state
+                    .create_room(broadcaster_id, None)
+                    .expect("create room");
+                for viewer_id in viewers {
+                    state
+                        .join_room(&room_id, viewer_id, None)
+                        .expect("join viewer");
+                    state.set_subscription(viewer_id, broadcaster_id, true, false);
+                }
+                while broadcaster_ctrl_rx.try_recv().is_ok() {}
+
+                Self {
+                    state,
+                    broadcaster_id,
+                    viewers,
+                    broadcaster_ctrl_rx,
+                }
+            }
+
+            fn drive_viewer_to_floor(&self, viewer_id: PeerId, start: Instant) {
+                let room = self.state.room_for_peer(self.broadcaster_id).expect("room");
+                let subs = room.subscriptions.get(&self.broadcaster_id).expect("subs");
+                let sub = subs.get(&viewer_id).expect("viewer sub");
+                let mut cg = sub.congestion.lock();
+                for step in 0..10 {
+                    cg.note_congestion(10_000_000, true, start + Duration::from_secs(step));
+                }
+                assert_eq!(cg.suggested_bps, MIN_ADAPTIVE_BITRATE_BPS);
+            }
+
+            fn drain_latest_hint(&mut self) -> Option<(Option<u32>, Option<u8>, ThrottleReason)> {
+                let mut latest = None;
+                while let Ok(msg) = self.broadcaster_ctrl_rx.try_recv() {
+                    if let ServerControl::BitrateHint {
+                        target_max_bps,
+                        min_fps_cap,
+                        congestion_source,
+                    } = msg
+                    {
+                        latest = Some((target_max_bps, min_fps_cap, congestion_source));
+                    }
+                }
+                latest
             }
         }
-        assert_eq!(latest_hint, Some((None, None, ThrottleReason::None)));
+
+        #[test]
+        fn protects_minority_floor_at_one_mbps_when_one_of_three_viewers_congests() {
+            let mut fx = ThreeViewerFixture::setup();
+            let base = Instant::now();
+            fx.drive_viewer_to_floor(fx.viewers[0], base);
+
+            let room = fx.state.room_for_peer(fx.broadcaster_id).expect("room");
+            SfuState::recompute_broadcaster_hint(
+                &room,
+                fx.broadcaster_id,
+                base + Duration::from_secs(10),
+            );
+
+            assert_eq!(
+                fx.drain_latest_hint(),
+                Some((Some(SFU_MINORITY_FLOOR_BPS), None, ThrottleReason::Viewer)),
+                "single congested viewer out of three must not push broadcaster below 1 Mbps"
+            );
+        }
+
+        #[test]
+        fn applies_extreme_floor_and_30fps_cap_when_majority_stays_at_floor() {
+            let mut fx = ThreeViewerFixture::setup();
+            let base = Instant::now();
+            fx.drive_viewer_to_floor(fx.viewers[0], base);
+            fx.drive_viewer_to_floor(fx.viewers[1], base + Duration::from_secs(12));
+
+            let room = fx.state.room_for_peer(fx.broadcaster_id).expect("room");
+            SfuState::recompute_broadcaster_hint(
+                &room,
+                fx.broadcaster_id,
+                base + Duration::from_secs(22),
+            );
+            SfuState::recompute_broadcaster_hint(
+                &room,
+                fx.broadcaster_id,
+                base + Duration::from_secs(25),
+            );
+            SfuState::recompute_broadcaster_hint(
+                &room,
+                fx.broadcaster_id,
+                base + Duration::from_secs(30),
+            );
+
+            assert_eq!(
+                fx.drain_latest_hint(),
+                Some((
+                    Some(MIN_ADAPTIVE_BITRATE_BPS),
+                    Some(30),
+                    ThrottleReason::Viewer
+                )),
+                "majority at floor for >= 2s must engage 400 kbps floor and 30 FPS cap"
+            );
+        }
+
+        #[test]
+        fn lifts_throttling_immediately_when_congested_viewers_unsubscribe() {
+            let mut fx = ThreeViewerFixture::setup();
+            let base = Instant::now();
+            fx.drive_viewer_to_floor(fx.viewers[0], base);
+            let room = fx.state.room_for_peer(fx.broadcaster_id).expect("room");
+            SfuState::recompute_broadcaster_hint(
+                &room,
+                fx.broadcaster_id,
+                base + Duration::from_secs(10),
+            );
+            let _ = fx.drain_latest_hint();
+
+            fx.state
+                .set_subscription(fx.viewers[0], fx.broadcaster_id, false, false);
+
+            assert_eq!(
+                fx.drain_latest_hint(),
+                Some((None, None, ThrottleReason::None)),
+                "unsubscribing the only congested viewer must immediately clear BitrateHint"
+            );
+        }
     }
 }

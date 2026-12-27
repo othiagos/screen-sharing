@@ -1,3 +1,5 @@
+//! Synthetic SMPTE video and sine-wave audio capturers used by headless integration tests.
+
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
@@ -10,14 +12,19 @@ use crate::media::traits::{
     AudioCapturer, MediaError, RawAudioFrame, RawVideoFrame, VideoCapturer,
 };
 
-/// Generates moving SMPTE color bars at configurable FPS and resolution for headless CI and E2E testing.
+/// Generates moving SMPTE color bars at configurable FPS and resolution for headless CI and E2E
+/// testing.
 #[derive(Debug, Clone, Default)]
 pub struct MockVideoCapturer {
+    /// Synthetic source width in pixels.
     pub base_width: u32,
+    /// Synthetic source height in pixels.
     pub base_height: u32,
 }
 
 impl MockVideoCapturer {
+    /// Creates a mock capturer with dimensions clamped to at least 64×64.
+    #[must_use]
     pub fn new(base_width: u32, base_height: u32) -> Self {
         Self {
             base_width: base_width.max(64),
@@ -26,6 +33,7 @@ impl MockVideoCapturer {
     }
 
     /// Generates a single moving SMPTE color bar RGBA frame for `frame_idx`.
+    #[must_use]
     pub fn generate_smpte_bars(width: u32, height: u32, frame_idx: u64) -> Vec<u8> {
         const BARS: [[u8; 4]; 7] = [
             [192, 192, 192, 255], // White/Gray
@@ -76,7 +84,7 @@ impl VideoCapturer for MockVideoCapturer {
             self.base_height
         };
         let (width, height) = resolution.compute_dimensions(src_w, src_h, false);
-        let target_fps = fps.clamp(1, 60) as u64;
+        let target_fps = u64::from(fps.clamp(1, 60));
         let frame_interval = Duration::from_micros(1_000_000 / target_fps);
 
         tokio::spawn(async move {
@@ -87,7 +95,7 @@ impl VideoCapturer for MockVideoCapturer {
 
             loop {
                 tokio::select! {
-                    _ = cancel.cancelled() => break,
+                    () = cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let rgba = Self::generate_smpte_bars(width, height, frame_idx);
                         frame_idx = frame_idx.wrapping_add(1);
@@ -110,15 +118,19 @@ impl VideoCapturer for MockVideoCapturer {
     }
 }
 
-/// Generates a continuous 440Hz stereo sine wave in 20ms (960 samples/ch at 48kHz) frames.
+/// Generates a continuous 440 Hz stereo sine wave in 20 ms (960 samples/ch at 48 kHz) frames.
 #[derive(Debug, Clone, Default)]
 pub struct MockAudioCapturer;
 
 impl MockAudioCapturer {
+    /// Creates a new [`MockAudioCapturer`].
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
 
+    /// Synthesizes one 20 ms 48 kHz stereo sine-wave frame, advancing `phase` in place.
+    #[must_use]
     pub fn generate_sine_frame(phase: &mut f32, freq_hz: f32) -> RawAudioFrame {
         let mut samples = Vec::with_capacity(RawAudioFrame::TOTAL_SAMPLES_20MS);
         let phase_step = TAU * freq_hz / (RawAudioFrame::SAMPLE_RATE as f32);
@@ -156,7 +168,7 @@ impl AudioCapturer for MockAudioCapturer {
 
             loop {
                 tokio::select! {
-                    _ = cancel.cancelled() => break,
+                    () = cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let frame = Self::generate_sine_frame(&mut phase, 440.0);
                         if tx.send(frame).await.is_err() {

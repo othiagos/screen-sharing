@@ -1,68 +1,126 @@
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+//! QUIC SFU client transport handling control signaling, video `UniStream`s, and audio datagrams.
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use quinn::{Connection, Endpoint, RecvStream, SendDatagramError, SendStream};
 use shared_protocol::{
-    decode_control_payload, encode_audio_packet, encode_control_frame, encode_video_packet,
-    AudioPacketHeader, ClientControl, ControlErrorCode, PeerId, PeerInfo, RoomId, ServerControl,
-    StreamMetadata, ThrottleReason, VideoFrameHeader, AUDIO_HEADER_LEN, MAX_AUDIO_PACKET_BYTES,
+    AUDIO_HEADER_LEN, AudioPacketHeader, ClientControl, ControlErrorCode, MAX_AUDIO_PACKET_BYTES,
     MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, MEDIA_KIND_AUDIO, MEDIA_KIND_VIDEO,
-    PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN,
+    PROTOCOL_VERSION, PeerId, PeerInfo, RoomId, ServerControl, StreamMetadata, ThrottleReason,
+    VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN, VideoFrameHeader, decode_control_payload,
+    encode_audio_packet, encode_control_frame, encode_video_packet,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::net::tls::{build_quic_client_config, sni_for_host, TofuCheckResult, TofuServerCertVerifier};
+use crate::net::error::NetworkError;
+use crate::net::tls::{
+    TofuCheckResult, TofuServerCertVerifier, build_quic_client_config, sni_for_host,
+};
 
 const MAX_IN_FLIGHT_VIDEO_STREAMS: usize = 6;
 
-/// High-level events emitted by `SfuClient` for the UI or application controller.
+/// Typed classification of a QUIC session disconnect for localized UI reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectKind {
+    /// Connection timed out without response from the server.
+    TimedOut,
+    /// Connection was cleanly closed by the application or server.
+    Closed,
+    /// Connection was unexpectedly reset by the remote peer.
+    Reset,
+    /// Any other transport close condition.
+    Other,
+}
+
+impl DisconnectKind {
+    fn from_connection_error(err: &quinn::ConnectionError) -> Self {
+        match err {
+            quinn::ConnectionError::TimedOut => Self::TimedOut,
+            quinn::ConnectionError::ApplicationClosed(_)
+            | quinn::ConnectionError::LocallyClosed => Self::Closed,
+            quinn::ConnectionError::Reset => Self::Reset,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// High-level events emitted by [`SfuClient`] for the UI or application controller.
 #[derive(Debug, Clone)]
 pub enum SfuEvent {
+    /// Server TLS identity is untrusted or changed and requires explicit TOFU confirmation.
     TrustRequired {
+        /// Server address (`host:port`) presented to the user.
         server_addr: String,
+        /// Observed SHA-256 leaf certificate fingerprint.
         fingerprint: String,
+        /// Previous trusted fingerprint when the server's identity changed.
         changed_from: Option<String>,
     },
+    /// Authenticated QUIC session established with the SFU.
     Connected {
+        /// Session [`PeerId`] assigned by the server.
         local_peer_id: PeerId,
+        /// Connected server address (`host:port`).
         server_addr: String,
     },
+    /// Successfully created or joined a room.
     RoomJoined {
+        /// Short room code.
         room_id: RoomId,
+        /// Local client's assigned [`PeerId`].
         local_peer_id: PeerId,
+        /// Participants already present in the room.
         peers: Vec<PeerInfo>,
     },
+    /// Another participant joined the current room.
     PeerJoined(PeerInfo),
+    /// Another participant left or disconnected from the current room.
     PeerLeft {
+        /// Departed peer's session ID.
         peer_id: PeerId,
     },
+    /// Another participant started, updated, or stopped broadcasting.
     PeerBroadcastUpdated {
+        /// Broadcaster's session ID.
         peer_id: PeerId,
+        /// New stream metadata, or `None` if broadcasting stopped.
         metadata: Option<StreamMetadata>,
     },
+    /// Server requested an immediate keyframe from the local broadcaster.
     ForceKeyframe,
+    /// Updated application-level round-trip time sample.
     RttUpdated {
+        /// Measured RTT in milliseconds.
         rtt_ms: u32,
     },
+    /// Structured control-plane error returned by the SFU server.
     ServerError {
+        /// Machine-readable error code.
         code: ControlErrorCode,
+        /// Server diagnostic detail.
         message: String,
     },
+    /// Active QUIC session closed or timed out.
     Disconnected {
+        /// Typed disconnect category for localized user messages.
+        kind: DisconnectKind,
+        /// Raw transport close reason string for diagnostic logs.
         reason: String,
     },
 }
 
 /// Callback hooks for incoming SFU media packets.
 pub trait MediaSink: Send + Sync + 'static {
+    /// Invoked on each incoming video frame `UniStream`.
     fn on_video_frame(&self, header: VideoFrameHeader, payload: Bytes);
+    /// Invoked on each incoming Opus audio datagram or fallback `UniStream`.
     fn on_audio_packet(&self, header: AudioPacketHeader, payload: Bytes);
 }
 
@@ -87,58 +145,88 @@ pub struct SfuClient {
 /// Snapshot of client-side network throughput and latency counters.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetworkCounters {
+    /// Latest measured RTT in milliseconds.
     pub rtt_ms: u32,
+    /// Cumulative outgoing media bytes sent over QUIC.
     pub bytes_sent: u64,
+    /// Cumulative incoming media bytes received over QUIC.
     pub bytes_received: u64,
+    /// Number of video frame `UniStream`s currently in flight.
     pub in_flight_video: usize,
 }
 
 /// Real-time QUIC path telemetry used by the adaptive bitrate controller.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QuicPathTelemetry {
+    /// Current path RTT in milliseconds.
     pub rtt_ms: u32,
+    /// Current congestion window in bytes.
     pub cwnd_bytes: u64,
+    /// Cumulative QUIC packets sent.
     pub sent_packets: u64,
+    /// Cumulative QUIC packets lost.
     pub lost_packets: u64,
+    /// Cumulative congestion events reported by Quinn.
     pub congestion_events: u64,
+    /// Number of video frame `UniStream`s currently in flight.
     pub in_flight_video: usize,
+    /// `true` if a recent video frame send exceeded the stall threshold (180 ms).
     pub send_stall_flagged: bool,
 }
 
 /// Latest SFU viewer-congestion hint delivered to the broadcaster.
 #[derive(Debug, Clone, Copy)]
 pub struct SfuBitrateHintSnapshot {
+    /// Optional downstream bitrate cap in bits per second.
     pub target_max_bps: Option<u32>,
+    /// Optional downstream FPS ceiling.
     pub min_fps_cap: Option<u8>,
+    /// Reported congestion cause.
     pub congestion_source: ThrottleReason,
+    /// Monotonic timestamp when this hint was received.
     pub updated_at: Instant,
 }
 
 /// Parameters required to connect and authenticate with an SFU node.
 #[derive(Debug, Clone)]
 pub struct ConnectRequest {
+    /// Target SFU server address (`host:port`).
     pub server_addr: String,
+    /// Requested participant nickname.
     pub nickname: String,
+    /// Optional shared access token (`SFU_AUTH_TOKEN`).
     pub auth_token: Option<String>,
+    /// Previously trusted SHA-256 fingerprint for TOFU pinning, if any.
     pub pinned_fingerprint: Option<String>,
 }
 
-/// Outcome of `connect_sfu`: either an active authenticated session or a TOFU verification prompt.
+/// Outcome of [`connect_sfu`]: either an active authenticated session or a TOFU verification
+/// prompt.
 pub enum ConnectOutcome {
+    /// Authenticated QUIC SFU session ready for room signaling and media.
     Connected(SfuClient),
+    /// Untrusted or changed server certificate requiring explicit user approval.
     TrustRequired {
+        /// Target server address (`host:port`).
         server_addr: String,
+        /// Observed colon-separated SHA-256 fingerprint.
         fingerprint: String,
+        /// Previously trusted fingerprint when a mismatch occurred.
         changed_from: Option<String>,
     },
 }
 
-/// Connects to an SFU server over QUIC with TOFU fingerprint enforcement and performs `Hello`/`Welcome`.
+/// Connects to an SFU server over QUIC with TOFU fingerprint enforcement and performs
+/// `Hello`/`Welcome`.
+///
+/// # Errors
+/// Returns [`NetworkError`] if address resolution, UDP socket binding, TLS/QUIC handshake, or
+/// `Hello`/`Welcome` authentication fails.
 pub async fn connect_sfu(
     req: ConnectRequest,
     event_tx: mpsc::UnboundedSender<SfuEvent>,
     media_sink: Arc<dyn MediaSink>,
-) -> Result<ConnectOutcome> {
+) -> Result<ConnectOutcome, NetworkError> {
     let (socket_addr, sni_host) = resolve_server_addr(&req.server_addr).await?;
 
     let verifier = match &req.pinned_fingerprint {
@@ -147,17 +235,15 @@ pub async fn connect_sfu(
     };
 
     let client_cfg = build_quic_client_config(Arc::clone(&verifier))?;
-    let bind_addr: SocketAddr = if socket_addr.is_ipv6() {
-        "[::]:0".parse()?
+    let bind_addr = if socket_addr.is_ipv6() {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
     } else {
-        "0.0.0.0:0".parse()?
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     };
-    let mut endpoint = Endpoint::client(bind_addr).context("Failed binding local UDP socket")?;
+    let mut endpoint = Endpoint::client(bind_addr).map_err(NetworkError::SocketBind)?;
     endpoint.set_default_client_config(client_cfg);
 
-    let connecting = endpoint
-        .connect(socket_addr, &sni_host)
-        .with_context(|| format!("Failed initiating QUIC connection to {socket_addr}"))?;
+    let connecting = endpoint.connect(socket_addr, &sni_host)?;
 
     let conn = match connecting.await {
         Ok(c) => c,
@@ -175,7 +261,7 @@ pub async fn connect_sfu(
                     changed_from: Some(expected),
                 });
             }
-            return Err(err).with_context(|| format!("QUIC TLS handshake failed to {}", req.server_addr));
+            return Err(NetworkError::Connection(err));
         }
     };
 
@@ -195,10 +281,7 @@ pub async fn connect_sfu(
         });
     }
 
-    let (mut ctrl_send, mut ctrl_recv) = conn
-        .open_bi()
-        .await
-        .context("Failed opening QUIC control stream")?;
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
 
     let hello = ClientControl::Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -209,20 +292,20 @@ pub async fn connect_sfu(
 
     let first_msg = tokio::time::timeout(Duration::from_secs(6), read_control_msg(&mut ctrl_recv))
         .await
-        .context("Timed out waiting for SFU Welcome")??
-        .context("SFU closed control stream before Welcome")?;
+        .map_err(|_| NetworkError::HandshakeTimeout)??
+        .ok_or(NetworkError::HandshakeClosed)?;
 
     let local_peer_id = match first_msg {
         ServerControl::Welcome { local_peer_id } => local_peer_id,
         ServerControl::Error { code, message } => {
             conn.close(0u32.into(), b"rejected");
             endpoint.close(0u32.into(), b"rejected");
-            anyhow::bail!("SFU rejected Hello ({code:?}): {message}");
+            return Err(NetworkError::ServerRejected { code, message });
         }
         other => {
             conn.close(0u32.into(), b"unexpected handshake");
             endpoint.close(0u32.into(), b"unexpected handshake");
-            anyhow::bail!("Unexpected handshake message: {other:?}");
+            return Err(NetworkError::UnexpectedHandshake(format!("{other:?}")));
         }
     };
 
@@ -271,12 +354,15 @@ pub async fn connect_sfu(
         let cancel_watch = cancel.clone();
         let ev = event_tx;
         tokio::spawn(async move {
-            let reason = tokio::select! {
-                _ = cancel_watch.cancelled() => return,
-                closed = conn_watch.closed() => format!("{closed}"),
+            let (kind, reason) = tokio::select! {
+                () = cancel_watch.cancelled() => return,
+                closed = conn_watch.closed() => (
+                    DisconnectKind::from_connection_error(&closed),
+                    format!("{closed}"),
+                ),
             };
             cancel_watch.cancel();
-            let _ = ev.send(SfuEvent::Disconnected { reason });
+            let _ = ev.send(SfuEvent::Disconnected { kind, reason });
         });
     }
 
@@ -298,36 +384,45 @@ pub async fn connect_sfu(
 }
 
 impl SfuClient {
+    /// Returns the server-assigned [`PeerId`] for this session.
+    #[must_use]
     pub fn local_peer_id(&self) -> PeerId {
         self.local_peer_id
     }
 
+    /// Enqueues a raw [`ClientControl`] message onto the control writer task.
     pub fn send_control(&self, msg: ClientControl) {
         let _ = self.ctrl_tx.send(msg);
     }
 
+    /// Requests creation of a new room with an optional password.
     pub fn create_room(&self, password: Option<String>) {
         self.send_control(ClientControl::CreateRoom { password });
     }
 
+    /// Requests joining an existing room by code and optional password.
     pub fn join_room(&self, room_id: String, password: Option<String>) {
         self.send_control(ClientControl::JoinRoom { room_id, password });
     }
 
+    /// Leaves the currently joined room.
     pub fn leave_room(&self) {
         self.send_control(ClientControl::LeaveRoom);
     }
 
+    /// Announces or updates the local broadcast metadata.
     pub fn start_broadcast(&self, metadata: StreamMetadata) {
         self.send_control(ClientControl::StartBroadcast { metadata });
     }
 
+    /// Ends the local broadcast and clears cached SFU bitrate hints.
     pub fn stop_broadcast(&self) {
         *self.sfu_bitrate_hint.lock() = None;
         self.send_stall_flag.store(false, Ordering::Release);
         self.send_control(ClientControl::StopBroadcast);
     }
 
+    /// Updates video/audio forwarding subscriptions for `broadcaster_id`.
     pub fn set_subscription(&self, broadcaster_id: PeerId, video: bool, audio: bool) {
         self.send_control(ClientControl::SetSubscription {
             broadcaster_id,
@@ -336,10 +431,12 @@ impl SfuClient {
         });
     }
 
+    /// Requests an immediate keyframe from `broadcaster_id`.
     pub fn request_keyframe(&self, broadcaster_id: PeerId) {
         self.send_control(ClientControl::RequestKeyframe { broadcaster_id });
     }
 
+    /// Reports viewer-side decoder drops/errors for SFU congestion control.
     pub fn send_viewer_feedback(
         &self,
         broadcaster_id: PeerId,
@@ -354,11 +451,13 @@ impl SfuClient {
     }
 
     /// Consumes and resets any server-requested IDR keyframe trigger.
+    #[must_use]
     pub fn take_force_keyframe(&self) -> bool {
         self.force_keyframe.swap(false, Ordering::AcqRel)
     }
 
     /// Snapshot of current RTT and byte counters.
+    #[must_use]
     pub fn counters(&self) -> NetworkCounters {
         let ping_rtt = self.rtt_ms.load(Ordering::Relaxed) as u32;
         let quic_rtt = self.conn.rtt().as_millis() as u32;
@@ -371,6 +470,7 @@ impl SfuClient {
     }
 
     /// Reads current QUIC path telemetry (RTT, cwnd, loss, congestion events, queue depth).
+    #[must_use]
     pub fn path_telemetry(&self) -> QuicPathTelemetry {
         let path = self.conn.stats().path;
         let path_rtt_ms = path.rtt.as_millis() as u32;
@@ -391,13 +491,22 @@ impl SfuClient {
     }
 
     /// Returns the latest non-expired SFU bitrate hint received for the local broadcaster.
+    #[must_use]
     pub fn sfu_bitrate_hint(&self) -> Option<SfuBitrateHintSnapshot> {
         let guard = self.sfu_bitrate_hint.lock();
         guard.filter(|snap| snap.updated_at.elapsed() <= Duration::from_secs(6))
     }
 
-    /// Enqueues an encoded H.264 frame over an independent QUIC UniStream (prevents frame head-of-line stalling).
-    pub fn send_video_frame(&self, header: &VideoFrameHeader, payload: &[u8]) -> Result<bool> {
+    /// Enqueues an encoded H.264 frame over an independent QUIC `UniStream` (prevents frame
+    /// head-of-line stalling).
+    ///
+    /// # Errors
+    /// Returns [`NetworkError::Protocol`] if encoding the video packet exceeds protocol limits.
+    pub fn send_video_frame(
+        &self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+    ) -> Result<bool, NetworkError> {
         let is_keyframe = (header.flags & VIDEO_FLAG_KEYFRAME) != 0;
         let current = self.in_flight_video.load(Ordering::Acquire);
         if current >= MAX_IN_FLIGHT_VIDEO_STREAMS && !is_keyframe {
@@ -405,14 +514,16 @@ impl SfuClient {
         }
 
         let packet = encode_video_packet(header, payload)?;
-        self.send_video_packet(packet, is_keyframe)
+        Ok(self.send_video_packet(packet, is_keyframe))
     }
 
-    /// Enqueues a pre-framed binary video packet (`VIDEO_HEADER_LEN + annex_b`) directly over QUIC with zero extra copies.
-    pub fn send_video_packet(&self, packet: Bytes, is_keyframe: bool) -> Result<bool> {
+    /// Enqueues a pre-framed binary video packet (`VIDEO_HEADER_LEN + payload`) directly over QUIC
+    /// with zero extra copies. Returns `false` if dropped due to in-flight backpressure.
+    #[must_use]
+    pub fn send_video_packet(&self, packet: Bytes, is_keyframe: bool) -> bool {
         let current = self.in_flight_video.load(Ordering::Acquire);
         if current >= MAX_IN_FLIGHT_VIDEO_STREAMS && !is_keyframe {
-            return Ok(false);
+            return false;
         }
 
         let len = packet.len() as u64;
@@ -431,7 +542,7 @@ impl SfuClient {
                 }
                 send.write_all(&packet).await?;
                 let _ = send.finish();
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), NetworkError>(())
             }
             .await;
 
@@ -446,11 +557,20 @@ impl SfuClient {
             }
         });
 
-        Ok(true)
+        true
     }
 
-    /// Sends a 20ms Opus packet over unreliable QUIC datagram (with UniStream fallback if datagrams unavailable).
-    pub fn send_audio_packet(&self, header: &AudioPacketHeader, payload: &[u8]) -> Result<()> {
+    /// Sends a 20 ms Opus packet over unreliable QUIC datagram (with `UniStream` fallback if
+    /// datagrams are unavailable).
+    ///
+    /// # Errors
+    /// Returns [`NetworkError::Protocol`] if the Opus payload exceeds protocol limits, or
+    /// [`NetworkError::Connection`] if the QUIC connection has closed.
+    pub fn send_audio_packet(
+        &self,
+        header: &AudioPacketHeader,
+        payload: &[u8],
+    ) -> Result<(), NetworkError> {
         let packet = encode_audio_packet(header, payload)?;
         let len = packet.len() as u64;
 
@@ -459,9 +579,11 @@ impl SfuClient {
                 self.bytes_sent.fetch_add(len, Ordering::Relaxed);
                 Ok(())
             }
-            Err(SendDatagramError::TooLarge)
-            | Err(SendDatagramError::Disabled)
-            | Err(SendDatagramError::UnsupportedByPeer) => {
+            Err(
+                SendDatagramError::TooLarge
+                | SendDatagramError::Disabled
+                | SendDatagramError::UnsupportedByPeer,
+            ) => {
                 let conn = self.conn.clone();
                 let bytes_sent = Arc::clone(&self.bytes_sent);
                 self.rt_handle.spawn(async move {
@@ -474,12 +596,11 @@ impl SfuClient {
                 });
                 Ok(())
             }
-            Err(SendDatagramError::ConnectionLost(err)) => {
-                Err(err).context("QUIC connection lost sending audio")
-            }
+            Err(SendDatagramError::ConnectionLost(err)) => Err(NetworkError::Connection(err)),
         }
     }
 
+    /// Gracefully cancels background tasks and closes the QUIC connection and UDP endpoint.
     pub fn disconnect(&self) {
         self.cancel.cancel();
         self.conn.close(0u32.into(), b"client disconnect");
@@ -487,7 +608,7 @@ impl SfuClient {
     }
 }
 
-async fn resolve_server_addr(addr_str: &str) -> Result<(SocketAddr, String)> {
+async fn resolve_server_addr(addr_str: &str) -> Result<(SocketAddr, String), NetworkError> {
     let trimmed = addr_str.trim();
     if let Ok(sock) = trimmed.parse::<SocketAddr>() {
         return Ok((sock, "localhost".to_string()));
@@ -495,14 +616,22 @@ async fn resolve_server_addr(addr_str: &str) -> Result<(SocketAddr, String)> {
 
     let (host, _) = trimmed
         .rsplit_once(':')
-        .context("Server address must be in host:port format")?;
+        .ok_or_else(|| NetworkError::InvalidServerAddress {
+            addr: trimmed.to_string(),
+        })?;
 
-    let mut resolved = tokio::net::lookup_host(trimmed)
-        .await
-        .with_context(|| format!("Failed resolving SFU host '{trimmed}'"))?;
+    let mut resolved =
+        tokio::net::lookup_host(trimmed)
+            .await
+            .map_err(|source| NetworkError::DnsResolution {
+                host: trimmed.to_string(),
+                source,
+            })?;
     let sock = resolved
         .next()
-        .with_context(|| format!("No IP address resolved for '{trimmed}'"))?;
+        .ok_or_else(|| NetworkError::NoResolvedAddress {
+            host: trimmed.to_string(),
+        })?;
 
     Ok((sock, sni_for_host(host)))
 }
@@ -515,7 +644,7 @@ fn spawn_control_writer(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                () = cancel.cancelled() => break,
                 maybe = ctrl_rx.recv() => {
                     let Some(msg) = maybe else { break };
                     if let Err(err) = write_control_msg(&mut ctrl_send, &msg).await {
@@ -540,7 +669,7 @@ fn spawn_control_reader(
     tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
-                _ = cancel.cancelled() => break,
+                () = cancel.cancelled() => break,
                 res = read_control_msg(&mut ctrl_recv) => match res {
                     Ok(Some(m)) => m,
                     Ok(None) => break,
@@ -620,7 +749,7 @@ fn spawn_ping_loop(ctrl_tx: mpsc::UnboundedSender<ClientControl>, cancel: Cancel
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                () = cancel.cancelled() => break,
                 _ = tick.tick() => {
                     let _ = ctrl_tx.send(ClientControl::Ping {
                         client_time_ms: now_unix_ms(),
@@ -640,7 +769,7 @@ fn spawn_uni_media_acceptor(
     tokio::spawn(async move {
         loop {
             let recv = tokio::select! {
-                _ = cancel.cancelled() => break,
+                () = cancel.cancelled() => break,
                 res = conn.accept_uni() => match res {
                     Ok(r) => r,
                     Err(err) => {
@@ -665,7 +794,7 @@ async fn read_uni_media_stream(
     mut recv: RecvStream,
     media_sink: Arc<dyn MediaSink>,
     bytes_received: Arc<AtomicU64>,
-) -> Result<()> {
+) -> Result<(), NetworkError> {
     let buf = recv
         .read_to_end(VIDEO_HEADER_LEN + MAX_VIDEO_FRAME_BYTES)
         .await?;
@@ -683,16 +812,17 @@ async fn read_uni_media_stream(
 
     if kind == MEDIA_KIND_AUDIO {
         if buf.len() > AUDIO_HEADER_LEN + MAX_AUDIO_PACKET_BYTES {
-            anyhow::bail!(
-                "Audio payload exceeds max {MAX_AUDIO_PACKET_BYTES} bytes"
-            );
+            return Err(NetworkError::AudioPayloadTooLarge {
+                actual: buf.len() - AUDIO_HEADER_LEN,
+                max: MAX_AUDIO_PACKET_BYTES,
+            });
         }
         let (header, payload) = AudioPacketHeader::decode(&buf)?;
         media_sink.on_audio_packet(header, Bytes::copy_from_slice(payload));
         return Ok(());
     }
 
-    anyhow::bail!("Unknown incoming QUIC UniStream kind={kind}")
+    Err(NetworkError::UnknownStreamKind { kind })
 }
 
 fn spawn_datagram_audio_reader(
@@ -704,7 +834,7 @@ fn spawn_datagram_audio_reader(
     tokio::spawn(async move {
         loop {
             let datagram = tokio::select! {
-                _ = cancel.cancelled() => break,
+                () = cancel.cancelled() => break,
                 res = conn.read_datagram() => match res {
                     Ok(d) => d,
                     Err(err) => {
@@ -722,22 +852,25 @@ fn spawn_datagram_audio_reader(
     });
 }
 
-async fn write_control_msg(send: &mut SendStream, msg: &ClientControl) -> Result<()> {
+async fn write_control_msg(send: &mut SendStream, msg: &ClientControl) -> Result<(), NetworkError> {
     let framed = encode_control_frame(msg)?;
     send.write_all(&framed).await?;
     Ok(())
 }
 
-async fn read_control_msg(recv: &mut RecvStream) -> Result<Option<ServerControl>> {
+async fn read_control_msg(recv: &mut RecvStream) -> Result<Option<ServerControl>, NetworkError> {
     let mut len_buf = [0u8; 4];
     match recv.read_exact(&mut len_buf).await {
         Ok(()) => {}
         Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(NetworkError::StreamRead(err)),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_CONTROL_FRAME_BYTES {
-        anyhow::bail!("Server control frame {len} exceeds {MAX_CONTROL_FRAME_BYTES}");
+        return Err(NetworkError::ControlFrameTooLarge {
+            actual: len,
+            max: MAX_CONTROL_FRAME_BYTES,
+        });
     }
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
@@ -748,6 +881,5 @@ async fn read_control_msg(recv: &mut RecvStream) -> Result<Option<ServerControl>
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64)
 }

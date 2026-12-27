@@ -1,3 +1,6 @@
+//! Desktop client library for Screen Share: configuration, i18n, QUIC networking,
+//! screen/audio capture & codecs, and native GPUI views.
+
 extern crate gpui_kit as gpui;
 
 rust_i18n::i18n!("locales", fallback = "en");

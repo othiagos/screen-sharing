@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::media::traits::{AudioCapturer, MediaError, RawAudioFrame};
 
 /// Collects `root_pid` and all recursive child process IDs from `/proc`.
+#[must_use]
 pub fn collect_process_tree_pids(root_pid: u32) -> HashSet<u32> {
     let mut pids = HashSet::new();
     if root_pid == 0 {
@@ -35,9 +36,10 @@ pub fn collect_process_tree_pids(root_pid: u32) -> HashSet<u32> {
                 if let Ok(content) = std::fs::read_to_string(children_path) {
                     for token in content.split_whitespace() {
                         if let Ok(child_pid) = token.parse::<u32>()
-                            && !pids.contains(&child_pid) {
-                                stack.push(child_pid);
-                            }
+                            && !pids.contains(&child_pid)
+                        {
+                            stack.push(child_pid);
+                        }
                     }
                 }
             }
@@ -53,12 +55,14 @@ struct CaptureCallbackState {
     channels: usize,
 }
 
-/// Linux PipeWire audio capturer supporting both Process-Isolated (`application.process.id`)
+/// Linux `PipeWire` audio capturer supporting both Process-Isolated (`application.process.id`)
 /// and System Global loopback capture.
 #[derive(Debug, Clone, Default)]
 pub struct PipeWireAudioCapturer;
 
 impl PipeWireAudioCapturer {
+    /// Creates a new [`PipeWireAudioCapturer`].
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
@@ -88,7 +92,8 @@ impl AudioCapturer for PipeWireAudioCapturer {
         std::thread::Builder::new()
             .name("pipewire-audio-capture".to_string())
             .spawn(move || {
-                if let Err(err) = run_pipewire_capture_loop(mode, tx, warning_tx, cancel) {
+                if let Err(err) = run_pipewire_capture_loop(mode, tx, warning_tx.as_ref(), &cancel)
+                {
                     warn!("PipeWire audio capture loop exited: {err}");
                 }
             })
@@ -103,8 +108,8 @@ impl AudioCapturer for PipeWireAudioCapturer {
 fn run_pipewire_capture_loop(
     mode: AudioCaptureMode,
     tx: mpsc::Sender<RawAudioFrame>,
-    warning_tx: Option<mpsc::UnboundedSender<String>>,
-    cancel: CancellationToken,
+    warning_tx: Option<&mpsc::UnboundedSender<String>>,
+    cancel: &CancellationToken,
 ) -> Result<(), MediaError> {
     pw::init();
 
@@ -135,20 +140,20 @@ fn run_pipewire_capture_loop(
             }
             if let Some(props) = global.props
                 && let Some(pid_str) = props.get(*pw::keys::APP_PROCESS_ID)
-                    && let Ok(node_pid) = pid_str.trim().parse::<u32>()
-                        && target_pids.contains(&node_pid) {
-                            let target_obj = props
-                                .get("object.serial")
-                                .map(str::to_string)
-                                .unwrap_or_else(|| global.id.to_string());
-                            info!(
-                                node_id = global.id,
-                                target_object = %target_obj,
-                                node_pid,
-                                "Matched PipeWire audio node for target process tree"
-                            );
-                            *matched_clone.borrow_mut() = Some((global.id, target_obj));
-                        }
+                && let Ok(node_pid) = pid_str.trim().parse::<u32>()
+                && target_pids.contains(&node_pid)
+            {
+                let target_obj = props
+                    .get("object.serial")
+                    .map_or_else(|| global.id.to_string(), str::to_string);
+                info!(
+                    node_id = global.id,
+                    target_object = %target_obj,
+                    node_pid,
+                    "Matched PipeWire audio node for target process tree"
+                );
+                *matched_clone.borrow_mut() = Some((global.id, target_obj));
+            }
         })
         .register();
 
@@ -189,7 +194,7 @@ fn run_pipewire_capture_loop(
                 pid,
                 "PipeWire audio node not found for PID; falling back to system global audio"
             );
-            if let Some(wtx) = &warning_tx {
+            if let Some(wtx) = warning_tx {
                 let _ = wtx.send(rust_i18n::t!("warnings.audio_fallback_system").into_owned());
             }
             properties! {
@@ -271,7 +276,7 @@ fn run_pipewire_capture_loop(
     let mut audio_info = spa::param::audio::AudioInfoRaw::new();
     audio_info.set_format(spa::param::audio::AudioFormat::F32LE);
     audio_info.set_rate(RawAudioFrame::SAMPLE_RATE);
-    audio_info.set_channels(RawAudioFrame::CHANNELS as u32);
+    audio_info.set_channels(u32::from(RawAudioFrame::CHANNELS));
 
     let obj = pw::spa::pod::Object {
         type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(),

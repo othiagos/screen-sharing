@@ -1,3 +1,5 @@
+//! End-to-end QUIC SFU streaming integration tests.
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,13 +9,13 @@ use desktop_client::media::{
     PeerVideoStore, RawAudioFrame, RawVideoFrame, VideoCapturer,
 };
 use desktop_client::net::{
-    connect_sfu, ConnectOutcome, ConnectRequest, MediaSink, SfuClient, SfuEvent,
+    ConnectOutcome, ConnectRequest, MediaSink, SfuClient, SfuEvent, connect_sfu,
 };
 use sfu_server::tls::TlsSource;
-use sfu_server::{spawn_sfu_server, SfuServerConfig};
+use sfu_server::{SfuServerConfig, spawn_sfu_server};
 use shared_protocol::{
-    AudioCaptureMode, CaptureTarget, ControlErrorCode, PeerId, StreamConfig, TargetResolution,
-    TEXT_FOCUS_FPS,
+    AudioCaptureMode, CaptureTarget, ControlErrorCode, PeerId, StreamConfig, TEXT_FOCUS_FPS,
+    TargetResolution,
 };
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -113,14 +115,18 @@ async fn test_headless_three_peer_quic_sfu_stream_and_auth() -> anyhow::Result<(
     // 1. Verify wrong server auth token is rejected cleanly
     let bad_auth = connect_peer(&addr_str, "Intruder", Some("bad-token"), &fingerprint).await;
     if let Ok(mut intruder) = bad_auth {
-        let rejected = wait_for_event(&mut intruder.events, Duration::from_secs(3), |ev| match ev {
-            SfuEvent::ServerError {
-                code: ControlErrorCode::Unauthorized,
-                ..
-            }
-            | SfuEvent::Disconnected { .. } => Some(()),
-            _ => None,
-        })
+        let rejected = wait_for_event(
+            &mut intruder.events,
+            Duration::from_secs(3),
+            |ev| match ev {
+                SfuEvent::ServerError {
+                    code: ControlErrorCode::Unauthorized,
+                    ..
+                }
+                | SfuEvent::Disconnected { .. } => Some(()),
+                _ => None,
+            },
+        )
         .await;
         assert!(rejected.is_ok(), "Expected Unauthorized or Disconnected");
         intruder.receiver.stop_all();
@@ -128,8 +134,13 @@ async fn test_headless_three_peer_quic_sfu_stream_and_auth() -> anyhow::Result<(
     }
 
     // 2. Broadcaster connects and creates password-protected room
-    let mut broadcaster =
-        connect_peer(&addr_str, "Broadcaster", Some("top-secret-token"), &fingerprint).await?;
+    let mut broadcaster = connect_peer(
+        &addr_str,
+        "Broadcaster",
+        Some("top-secret-token"),
+        &fingerprint,
+    )
+    .await?;
     let broadcaster_id: PeerId = broadcaster.client.local_peer_id();
     broadcaster
         .client
@@ -149,13 +160,17 @@ async fn test_headless_three_peer_quic_sfu_stream_and_auth() -> anyhow::Result<(
     viewer_a
         .client
         .join_room(room_id.clone(), Some("wrong-pass".to_string()));
-    wait_for_event(&mut viewer_a.events, Duration::from_secs(3), |ev| match ev {
-        SfuEvent::ServerError {
-            code: ControlErrorCode::InvalidPassword,
-            ..
-        } => Some(()),
-        _ => None,
-    })
+    wait_for_event(
+        &mut viewer_a.events,
+        Duration::from_secs(3),
+        |ev| match ev {
+            SfuEvent::ServerError {
+                code: ControlErrorCode::InvalidPassword,
+                ..
+            } => Some(()),
+            _ => None,
+        },
+    )
     .await?;
 
     viewer_a
@@ -181,22 +196,28 @@ async fn test_headless_three_peer_quic_sfu_stream_and_auth() -> anyhow::Result<(
         audio_mode: AudioCaptureMode::SystemGlobal,
     };
 
+    let video_cap: Arc<dyn VideoCapturer> = Arc::new(MockVideoCapturer::new(640, 360));
+    let audio_cap: Arc<dyn AudioCapturer> = Arc::new(MockAudioCapturer::new());
     let broadcast = LocalBroadcastSession::start_with_capturers(
-        broadcaster.client.clone(),
-        stream_cfg,
-        Arc::new(MockVideoCapturer::new(640, 360)),
-        Arc::new(MockAudioCapturer::new()),
-        Arc::clone(&broadcaster.video_store),
+        &broadcaster.client,
+        &stream_cfg,
+        &video_cap,
+        &audio_cap,
+        &broadcaster.video_store,
         None,
     )?;
 
-    wait_for_event(&mut viewer_a.events, Duration::from_secs(3), |ev| match ev {
-        SfuEvent::PeerBroadcastUpdated {
-            peer_id,
-            metadata: Some(_),
-        } if peer_id == broadcaster_id => Some(()),
-        _ => None,
-    })
+    wait_for_event(
+        &mut viewer_a.events,
+        Duration::from_secs(3),
+        |ev| match ev {
+            SfuEvent::PeerBroadcastUpdated {
+                peer_id,
+                metadata: Some(_),
+            } if peer_id == broadcaster_id => Some(()),
+            _ => None,
+        },
+    )
     .await?;
 
     // 5. ViewerA subscribes immediately and verifies >= 25 video frames + >= 35 audio packets
@@ -211,8 +232,7 @@ async fn test_headless_three_peer_quic_sfu_stream_and_auth() -> anyhow::Result<(
         viewer_a_audio_pkts = viewer_a
             .audio_mixer
             .peer_audio_stats(broadcaster_id)
-            .map(|s| s.3)
-            .unwrap_or(0);
+            .map_or(0, |s| s.3);
         if viewer_a_frames >= 25 && viewer_a_audio_pkts >= 35 {
             break;
         }
@@ -258,17 +278,17 @@ async fn test_headless_three_peer_quic_sfu_stream_and_auth() -> anyhow::Result<(
     viewer_b.client.request_keyframe(broadcaster_id);
 
     let deadline_b = Instant::now() + Duration::from_secs(4);
-    let mut viewer_b_frames = 0u64;
+    let mut late_viewer_frames = 0u64;
     while Instant::now() < deadline_b {
-        viewer_b_frames = viewer_b.video_store.latest_peer_generation(broadcaster_id);
-        if viewer_b_frames >= 4 {
+        late_viewer_frames = viewer_b.video_store.latest_peer_generation(broadcaster_id);
+        if late_viewer_frames >= 4 {
             break;
         }
         sleep(Duration::from_millis(30)).await;
     }
     assert!(
-        viewer_b_frames >= 4,
-        "Late subscriber ViewerB expected >= 4 decoded frames via forced IDR, got {viewer_b_frames}"
+        late_viewer_frames >= 4,
+        "Late subscriber ViewerB expected >= 4 decoded frames via forced IDR, got {late_viewer_frames}"
     );
 
     // 7. ViewerB unsubscribes and stops receiving new frames while ViewerA keeps advancing
@@ -276,31 +296,35 @@ async fn test_headless_three_peer_quic_sfu_stream_and_auth() -> anyhow::Result<(
         .client
         .set_subscription(broadcaster_id, false, false);
     sleep(Duration::from_millis(150)).await;
-    let b_frozen_gen = viewer_b.video_store.latest_peer_generation(broadcaster_id);
-    let a_before_gen = viewer_a.video_store.latest_peer_generation(broadcaster_id);
+    let late_frozen_gen = viewer_b.video_store.latest_peer_generation(broadcaster_id);
+    let viewer_a_before_gen = viewer_a.video_store.latest_peer_generation(broadcaster_id);
 
     sleep(Duration::from_millis(600)).await;
-    let b_after_gen = viewer_b.video_store.latest_peer_generation(broadcaster_id);
-    let a_after_gen = viewer_a.video_store.latest_peer_generation(broadcaster_id);
+    let late_after_gen = viewer_b.video_store.latest_peer_generation(broadcaster_id);
+    let viewer_a_after_gen = viewer_a.video_store.latest_peer_generation(broadcaster_id);
 
     assert_eq!(
-        b_frozen_gen, b_after_gen,
+        late_frozen_gen, late_after_gen,
         "Unsubscribed ViewerB should stop advancing video frames"
     );
     assert!(
-        a_after_gen > a_before_gen,
-        "ViewerA should continue advancing video frames ({a_before_gen} -> {a_after_gen})"
+        viewer_a_after_gen > viewer_a_before_gen,
+        "ViewerA should continue advancing video frames ({viewer_a_before_gen} -> {viewer_a_after_gen})"
     );
 
     // Clean shutdown
     broadcast.stop(&broadcaster.client);
-    wait_for_event(&mut viewer_a.events, Duration::from_secs(3), |ev| match ev {
-        SfuEvent::PeerBroadcastUpdated {
-            peer_id,
-            metadata: None,
-        } if peer_id == broadcaster_id => Some(()),
-        _ => None,
-    })
+    wait_for_event(
+        &mut viewer_a.events,
+        Duration::from_secs(3),
+        |ev| match ev {
+            SfuEvent::PeerBroadcastUpdated {
+                peer_id,
+                metadata: None,
+            } if peer_id == broadcaster_id => Some(()),
+            _ => None,
+        },
+    )
     .await?;
 
     broadcaster.receiver.stop_all();
@@ -412,14 +436,16 @@ async fn test_unexpected_capture_end_stops_broadcast_and_notifies_peers() -> any
         audio_mode: AudioCaptureMode::SystemGlobal,
     };
 
+    let video_cap: Arc<dyn VideoCapturer> = Arc::new(EndingVideoCapturer);
+    let audio_cap: Arc<dyn AudioCapturer> = Arc::new(ObservingAudioCapturer {
+        observed_cancel: Arc::clone(&observed_audio_cancel),
+    });
     let broadcast = LocalBroadcastSession::start_with_capturers(
-        broadcaster.client.clone(),
-        stream_cfg,
-        Arc::new(EndingVideoCapturer),
-        Arc::new(ObservingAudioCapturer {
-            observed_cancel: Arc::clone(&observed_audio_cancel),
-        }),
-        Arc::clone(&broadcaster.video_store),
+        &broadcaster.client,
+        &stream_cfg,
+        &video_cap,
+        &audio_cap,
+        &broadcaster.video_store,
         None,
     )?;
 
@@ -514,23 +540,26 @@ async fn test_reading_mode_5fps_vbr_stream_end_to_end() -> anyhow::Result<()> {
         audio_mode: AudioCaptureMode::None,
     };
 
+    let video_cap: Arc<dyn VideoCapturer> = Arc::new(MockVideoCapturer::new(640, 360));
+    let audio_cap: Arc<dyn AudioCapturer> = Arc::new(MockAudioCapturer::new());
     let broadcast = LocalBroadcastSession::start_with_capturers(
-        broadcaster.client.clone(),
-        stream_cfg,
-        Arc::new(MockVideoCapturer::new(640, 360)),
-        Arc::new(MockAudioCapturer::new()),
-        Arc::clone(&broadcaster.video_store),
+        &broadcaster.client,
+        &stream_cfg,
+        &video_cap,
+        &audio_cap,
+        &broadcaster.video_store,
         None,
     )?;
 
-    let announced_meta = wait_for_event(&mut viewer.events, Duration::from_secs(3), |ev| match ev {
-        SfuEvent::PeerBroadcastUpdated {
-            peer_id,
-            metadata: Some(meta),
-        } if peer_id == broadcaster_id => Some(meta),
-        _ => None,
-    })
-    .await?;
+    let announced_meta =
+        wait_for_event(&mut viewer.events, Duration::from_secs(3), |ev| match ev {
+            SfuEvent::PeerBroadcastUpdated {
+                peer_id,
+                metadata: Some(meta),
+            } if peer_id == broadcaster_id => Some(meta),
+            _ => None,
+        })
+        .await?;
     assert_eq!(announced_meta.fps, TEXT_FOCUS_FPS);
     assert_eq!(announced_meta.codec_name, "Tiles-4:4:4");
     assert!(!announced_meta.has_audio);

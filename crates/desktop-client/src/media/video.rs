@@ -1,41 +1,41 @@
 use std::os::raw::{c_int, c_void};
-use std::ptr::{addr_of_mut, from_mut, null, null_mut};
+use std::ptr::{addr_of_mut, from_mut, from_ref, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use fast_image_resize::{
-    images::{Image, ImageRef},
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image, ImageRef},
 };
 use openh264::{
+    OpenH264API,
     decoder::{Decoder, DecoderConfig},
     formats::{YUVBuffer, YUVSource},
-    OpenH264API,
 };
 #[cfg(test)]
 use openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT;
 use openh264_sys2::{
-    videoFormatI420, videoFrameTypeI, videoFrameTypeIDR, EUsageType, ISVCEncoder, ISVCEncoderVtbl,
-    SBitrateInfo, SEncParamExt, SFrameBSInfo, SSourcePicture, API as OpenH264SysApi,
-    CAMERA_VIDEO_REAL_TIME, CONSTANT_ID, ENCODER_OPTION, ENCODER_OPTION_BITRATE,
-    ENCODER_OPTION_DATAFORMAT, ENCODER_OPTION_FRAME_RATE, ENCODER_OPTION_MAX_BITRATE,
-    ENCODER_OPTION_TRACE_LEVEL, RC_QUALITY_MODE, SCREEN_CONTENT_REAL_TIME, SM_FIXEDSLCNUM_SLICE,
-    SM_SINGLE_SLICE, SPATIAL_LAYER_ALL, WELS_LOG_QUIET,
+    API as OpenH264SysApi, CAMERA_VIDEO_REAL_TIME, CONSTANT_ID, ENCODER_OPTION,
+    ENCODER_OPTION_BITRATE, ENCODER_OPTION_DATAFORMAT, ENCODER_OPTION_FRAME_RATE,
+    ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_TRACE_LEVEL, EUsageType, ISVCEncoder,
+    ISVCEncoderVtbl, RC_QUALITY_MODE, SBitrateInfo, SCREEN_CONTENT_REAL_TIME, SEncParamExt,
+    SFrameBSInfo, SM_FIXEDSLCNUM_SLICE, SM_SINGLE_SLICE, SPATIAL_LAYER_ALL, SSourcePicture,
+    WELS_LOG_QUIET, videoFormatI420, videoFrameTypeI, videoFrameTypeIDR,
 };
 use shared_protocol::{CaptureTarget, TargetResolution};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use yuv::{
-    bgra_to_yuv420, bgra_to_yuv_nv12, rgba_to_yuv420, rgba_to_yuv_nv12, yuv420_to_bgra,
-    yuv420_to_rgba, BufferStoreMut, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImage,
-    YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
+    BufferStoreMut, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut,
+    YuvRange, YuvStandardMatrix, bgra_to_yuv_nv12, bgra_to_yuv420, rgba_to_yuv_nv12,
+    rgba_to_yuv420, yuv420_to_bgra, yuv420_to_rgba,
 };
 
 #[cfg(target_os = "windows")]
 use crate::media::capture_win::{
-    list_windows_win32_with_dims, CapturePoll, DxgiMonitorDuplicator, Win32WindowCapturer,
+    CapturePoll, DxgiMonitorDuplicator, Win32WindowCapturer, list_windows_win32_with_dims,
 };
 use crate::media::traits::{
     FrameBufferPool, MediaError, RawVideoFrame, SharedFrameBuffer, VideoCapturer, VideoDecoder,
@@ -43,6 +43,9 @@ use crate::media::traits::{
 };
 
 /// Scales an arbitrary RGBA buffer to `resolution` using Bilinear filtering while keeping even dimensions.
+///
+/// # Errors
+/// Returns [`MediaError::VideoCapture`] if dimensions/buffer length are invalid or resizing fails.
 pub fn scale_rgba_frame(
     src_rgba: &[u8],
     src_width: u32,
@@ -66,6 +69,9 @@ pub fn scale_rgba_frame(
 /// Scales a borrowed 32bpp RGBA/BGRA buffer into a recycled pooled buffer using Bilinear filtering.
 ///
 /// When `dst == src`, copies directly into a warm pooled buffer without resizing.
+///
+/// # Errors
+/// Returns [`MediaError::VideoCapture`] if dimensions/buffer length are invalid or resizing fails.
 pub fn scale_pixel_buffer_pooled(
     resizer: &mut Resizer,
     pool: &Arc<FrameBufferPool>,
@@ -93,8 +99,13 @@ pub fn scale_pixel_buffer_pooled(
         return Ok((dst_width, dst_height, pool.wrap(dst)));
     }
 
-    let src_view = ImageRef::new(src_width, src_height, &src_bytes[..expected_len], PixelType::U8x4)
-        .map_err(|e| MediaError::VideoCapture(format!("fast_image_resize src error: {e}")))?;
+    let src_view = ImageRef::new(
+        src_width,
+        src_height,
+        &src_bytes[..expected_len],
+        PixelType::U8x4,
+    )
+    .map_err(|e| MediaError::VideoCapture(format!("fast_image_resize src error: {e}")))?;
 
     let dst_len = (dst_width as usize) * (dst_height as usize) * 4;
     let dst_buf = pool.take_with_len(dst_len);
@@ -112,6 +123,9 @@ pub fn scale_pixel_buffer_pooled(
 }
 
 /// Zero-copy pass-through when `dst == src` on an already-owned buffer; otherwise resizes into `pool`.
+///
+/// # Errors
+/// Returns [`MediaError::VideoCapture`] if dimensions/buffer length are invalid or resizing fails.
 pub fn scale_owned_pixel_buffer_pooled(
     resizer: &mut Resizer,
     pool: &Arc<FrameBufferPool>,
@@ -149,8 +163,11 @@ pub fn scale_owned_pixel_buffer_pooled(
     )
 }
 
-#[inline(always)]
-fn validate_even_yuv_dims(buf: &[u8], width: u32, height: u32) -> Result<(usize, usize), MediaError> {
+fn validate_even_yuv_dims(
+    buf: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(usize, usize), MediaError> {
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(MediaError::Codec(format!(
             "YUV420 requires non-zero even dimensions, got {width}x{height}"
@@ -254,6 +271,10 @@ fn convert_32bpp_to_yuv_420(
     Ok(())
 }
 
+/// Converts tightly-packed RGBA pixels into planar I420 (`YUV420p`) inside `yuv_buf`.
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if dimensions are odd/zero, the input buffer is too small, or SIMD conversion fails.
 pub fn rgba_to_yuv420p_into(
     rgba: &[u8],
     width: u32,
@@ -263,6 +284,10 @@ pub fn rgba_to_yuv420p_into(
     convert_32bpp_to_yuv_420(rgba, width, height, false, false, yuv_buf)
 }
 
+/// Converts tightly-packed BGRA pixels into planar I420 (`YUV420p`) inside `yuv_buf`.
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if dimensions are odd/zero, the input buffer is too small, or SIMD conversion fails.
 pub fn bgra_to_yuv420p_into(
     bgra: &[u8],
     width: u32,
@@ -272,6 +297,10 @@ pub fn bgra_to_yuv420p_into(
     convert_32bpp_to_yuv_420(bgra, width, height, true, false, yuv_buf)
 }
 
+/// Converts tightly-packed RGBA pixels into semi-planar NV12 inside `nv12_buf`.
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if dimensions are odd/zero, the input buffer is too small, or SIMD conversion fails.
 pub fn rgba_to_nv12_into(
     rgba: &[u8],
     width: u32,
@@ -281,6 +310,10 @@ pub fn rgba_to_nv12_into(
     convert_32bpp_to_yuv_420(rgba, width, height, false, true, nv12_buf)
 }
 
+/// Converts tightly-packed BGRA pixels into semi-planar NV12 inside `nv12_buf`.
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if dimensions are odd/zero, the input buffer is too small, or SIMD conversion fails.
 pub fn bgra_to_nv12_into(
     bgra: &[u8],
     width: u32,
@@ -290,10 +323,18 @@ pub fn bgra_to_nv12_into(
     convert_32bpp_to_yuv_420(bgra, width, height, true, true, nv12_buf)
 }
 
+/// Converts tightly-packed RGBA pixels into an owned [`YUVBuffer`].
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if dimensions are odd/zero, the input buffer is too small, or SIMD conversion fails.
 pub fn rgba_to_yuv420p(rgba: &[u8], width: u32, height: u32) -> Result<YUVBuffer, MediaError> {
     let mut yuv_buf = Vec::new();
     rgba_to_yuv420p_into(rgba, width, height, &mut yuv_buf)?;
-    Ok(YUVBuffer::from_vec(yuv_buf, width as usize, height as usize))
+    Ok(YUVBuffer::from_vec(
+        yuv_buf,
+        width as usize,
+        height as usize,
+    ))
 }
 
 /// Converts a tightly-packed RGBA buffer to BGRA in place (used for GPUI `RenderImage` on Linux/mock sources).
@@ -304,19 +345,19 @@ pub fn rgba_to_bgra_in_place(buf: &mut [u8]) {
     }
 }
 
-pub fn yuv420p_planar_to_rgba(
-    yuv: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, MediaError> {
+/// Converts planar I420 (`YUV420p`) pixels into a tightly-packed RGBA buffer.
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if dimensions are zero or the planar buffer is too small.
+pub fn yuv420p_planar_to_rgba(yuv: &[u8], width: u32, height: u32) -> Result<Vec<u8>, MediaError> {
     yuv420p_planar_to_32bpp(yuv, width, height, false)
 }
 
-pub fn yuv420p_planar_to_bgra(
-    yuv: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, MediaError> {
+/// Converts planar I420 (`YUV420p`) pixels into a tightly-packed BGRA buffer.
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if dimensions are zero or the planar buffer is too small.
+pub fn yuv420p_planar_to_bgra(yuv: &[u8], width: u32, height: u32) -> Result<Vec<u8>, MediaError> {
     yuv420p_planar_to_32bpp(yuv, width, height, true)
 }
 
@@ -337,44 +378,25 @@ fn yuv420p_planar_to_32bpp(
         )));
     }
     let mut out = vec![0u8; y_len * 4];
-    yuv420p_to_32bpp(
-        &yuv[..y_len],
-        &yuv[y_len..y_len + uv_len],
-        &yuv[y_len + uv_len..y_len + uv_len * 2],
-        w,
-        h,
-        (w, w / 2, w / 2),
-        &mut out,
-        bgra,
-    );
+    let planar = YuvPlanarImage {
+        y_plane: &yuv[..y_len],
+        y_stride: width,
+        u_plane: &yuv[y_len..y_len + uv_len],
+        u_stride: width / 2,
+        v_plane: &yuv[y_len + uv_len..y_len + uv_len * 2],
+        v_stride: width / 2,
+        width,
+        height,
+    };
+    yuv420p_to_32bpp(&planar, &mut out, bgra);
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn yuv420p_to_32bpp(
-    y_plane: &[u8],
-    u_plane: &[u8],
-    v_plane: &[u8],
-    width: usize,
-    height: usize,
-    strides: (usize, usize, usize),
-    out: &mut [u8],
-    bgra: bool,
-) {
-    let planar = YuvPlanarImage {
-        y_plane,
-        y_stride: strides.0 as u32,
-        u_plane,
-        u_stride: strides.1 as u32,
-        v_plane,
-        v_stride: strides.2 as u32,
-        width: width as u32,
-        height: height as u32,
-    };
-    let out_stride = (width * 4) as u32;
+fn yuv420p_to_32bpp(planar: &YuvPlanarImage<'_, u8>, out: &mut [u8], bgra: bool) {
+    let out_stride = planar.width * 4;
     let res = if bgra {
         yuv420_to_bgra(
-            &planar,
+            planar,
             out,
             out_stride,
             YuvRange::Limited,
@@ -382,7 +404,7 @@ fn yuv420p_to_32bpp(
         )
     } else {
         yuv420_to_rgba(
-            &planar,
+            planar,
             out,
             out_stride,
             YuvRange::Limited,
@@ -395,6 +417,7 @@ fn yuv420p_to_32bpp(
 }
 
 /// Scans an H.264 Annex-B bitstream for an IDR keyframe NAL unit (type 5).
+#[must_use]
 pub fn is_h264_keyframe(annex_b: &[u8]) -> bool {
     let mut i = 0;
     while i + 3 < annex_b.len() {
@@ -436,10 +459,9 @@ fn usage_type_for_fps(fps: u8) -> EUsageType {
     }
 }
 
-/// Direct low-level OpenH264 wrapper that initializes `SEncParamExt` with real multi-slice
+/// Direct low-level `OpenH264` wrapper that initializes `SEncParamExt` with real multi-slice
 /// threading (`SM_FIXEDSLCNUM_SLICE`), disables unused webcam background detection, and writes
 /// contiguous Annex-B layers directly into the caller's `BytesMut`.
-#[allow(non_snake_case)]
 struct RawOpenH264Encoder {
     api: OpenH264API,
     encoder_ptr: *mut *const ISVCEncoderVtbl,
@@ -451,17 +473,26 @@ struct RawOpenH264Encoder {
         unsafe extern "C" fn(*mut ISVCEncoder, *const SSourcePicture, *mut SFrameBSInfo) -> c_int,
     force_intra_frame: unsafe extern "C" fn(*mut ISVCEncoder, bool) -> c_int,
     set_option: unsafe extern "C" fn(*mut ISVCEncoder, ENCODER_OPTION, *mut c_void) -> c_int,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Queried in unit tests to verify OpenH264 multi-slice configuration"
+        )
+    )]
     get_option: unsafe extern "C" fn(*mut ISVCEncoder, ENCODER_OPTION, *mut c_void) -> c_int,
     bit_stream_info: SFrameBSInfo,
 }
 
+// SAFETY: `RawOpenH264Encoder` owns its `ISVCEncoder` instance exclusively and requires `&mut self`
+// for all FFI calls, so moving it across threads is sound without concurrent aliasing.
 unsafe impl Send for RawOpenH264Encoder {}
 
 impl RawOpenH264Encoder {
     fn new() -> Result<Self, MediaError> {
         let api = OpenH264API::from_source();
-        let mut encoder_ptr = null::<ISVCEncoderVtbl>() as *mut *const ISVCEncoderVtbl;
+        let mut encoder_ptr = null_mut::<*const ISVCEncoderVtbl>();
+        // SAFETY: `encoder_ptr` is a valid out-pointer written by `WelsCreateSVCEncoder`.
         let rc = unsafe { api.WelsCreateSVCEncoder(from_mut(&mut encoder_ptr)) };
         if rc != 0 || encoder_ptr.is_null() {
             return Err(MediaError::Codec(format!(
@@ -469,10 +500,14 @@ impl RawOpenH264Encoder {
             )));
         }
 
+        // SAFETY: `WelsCreateSVCEncoder` succeeded (`rc == 0`) and returned a non-null C++
+        // `ISVCEncoder*` whose first field points to a static `ISVCEncoderVtbl`.
         let vtbl = unsafe { &**encoder_ptr };
         let missing = || MediaError::Codec("OpenH264 ISVCEncoder vtable missing fn".to_string());
         let set_option = vtbl.SetOption.ok_or_else(missing)?;
         let mut trace_level = WELS_LOG_QUIET;
+        // SAFETY: `encoder_ptr` is a live `ISVCEncoder*` and `trace_level` matches the `c_int`
+        // payload expected by `ENCODER_OPTION_TRACE_LEVEL`.
         unsafe {
             let _ = set_option(
                 encoder_ptr,
@@ -511,6 +546,9 @@ impl RawOpenH264Encoder {
             ));
         }
 
+        // SAFETY: `self.encoder_ptr` is owned exclusively by `self` (`&mut self`); `params`,
+        // `trace_level`, and `data_format` are properly initialized C ABI structs/scalars that
+        // outlive each OpenH264 FFI call.
         unsafe {
             if self.initialized {
                 let _ = (self.uninitialize)(self.encoder_ptr);
@@ -518,7 +556,7 @@ impl RawOpenH264Encoder {
             }
 
             let mut params = SEncParamExt::default();
-            let rc = (self.get_default_params)(self.encoder_ptr, &mut params);
+            let rc = (self.get_default_params)(self.encoder_ptr, from_mut(&mut params));
             if rc != 0 {
                 return Err(MediaError::Codec(format!(
                     "OpenH264 GetDefaultParams failed (rc={rc})"
@@ -526,9 +564,8 @@ impl RawOpenH264Encoder {
             }
 
             let clamped_fps = fps.clamp(1, 60);
-            let wanted_threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 4) as u16)
-                .unwrap_or(2);
+            let wanted_threads =
+                std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4) as u16);
             // OpenH264 requires enough macroblock rows per slice for SM_FIXEDSLCNUM_SLICE.
             let effective_threads = if height >= u32::from(wanted_threads) * 32 {
                 wanted_threads
@@ -569,7 +606,7 @@ impl RawOpenH264Encoder {
                 layer.sSliceArgument.uiSliceNum = 1;
             }
 
-            let rc = (self.initialize_ext)(self.encoder_ptr, &params);
+            let rc = (self.initialize_ext)(self.encoder_ptr, from_ref(&params));
             if rc != 0 {
                 return Err(MediaError::Codec(format!(
                     "OpenH264 InitializeExt failed for {width}x{height} (rc={rc})"
@@ -600,6 +637,7 @@ impl RawOpenH264Encoder {
 
     fn force_intra_frame(&mut self) {
         if self.initialized {
+            // SAFETY: `self.encoder_ptr` is initialized and exclusively borrowed via `&mut self`.
             unsafe {
                 let _ = (self.force_intra_frame)(self.encoder_ptr, true);
             }
@@ -607,6 +645,7 @@ impl RawOpenH264Encoder {
     }
 
     unsafe fn set_option(&mut self, opt: ENCODER_OPTION, val: *mut c_void) -> c_int {
+        // SAFETY: Caller guarantees `val` points to a valid value of the C type expected by `opt`.
         unsafe { (self.set_option)(self.encoder_ptr, opt, val) }
     }
 
@@ -616,6 +655,8 @@ impl RawOpenH264Encoder {
             return None;
         }
         let mut params = SEncParamExt::default();
+        // SAFETY: `self.encoder_ptr` is initialized and `params` matches `SEncParamExt` expected
+        // by `ENCODER_OPTION_SVC_ENCODE_PARAM_EXT`.
         let rc = unsafe {
             (self.get_option)(
                 self.encoder_ptr,
@@ -628,29 +669,37 @@ impl RawOpenH264Encoder {
 
     fn encode_i420_into(
         &mut self,
-        (y, u, v): (&[u8], &[u8], &[u8]),
+        (y_plane, u_plane, v_plane): (&[u8], &[u8], &[u8]),
         width: u32,
         height: u32,
         ts_ms: i64,
         out_annex_b: &mut BytesMut,
     ) -> Result<bool, MediaError> {
-        let w = width as c_int;
-        let h = height as c_int;
+        let width_i = width as c_int;
+        let height_i = height as c_int;
         let source = SSourcePicture {
             iColorFormat: videoFormatI420,
-            iStride: [w, w / 2, w / 2, 0],
+            iStride: [width_i, width_i / 2, width_i / 2, 0],
             pData: [
-                y.as_ptr().cast_mut(),
-                u.as_ptr().cast_mut(),
-                v.as_ptr().cast_mut(),
+                y_plane.as_ptr().cast_mut(),
+                u_plane.as_ptr().cast_mut(),
+                v_plane.as_ptr().cast_mut(),
                 null_mut(),
             ],
-            iPicWidth: w,
-            iPicHeight: h,
+            iPicWidth: width_i,
+            iPicHeight: height_i,
             uiTimeStamp: ts_ms,
         };
 
-        let rc = unsafe { (self.encode_frame)(self.encoder_ptr, &source, &mut self.bit_stream_info) };
+        // SAFETY: `source` plane pointers refer to live slices `y_plane`, `u_plane`, `v_plane` for
+        // the duration of `EncodeFrame`, and `self.bit_stream_info` is exclusively owned by `self`.
+        let rc = unsafe {
+            (self.encode_frame)(
+                self.encoder_ptr,
+                from_ref(&source),
+                from_mut(&mut self.bit_stream_info),
+            )
+        };
         if rc != 0 {
             return Err(MediaError::Codec(format!(
                 "OpenH264 EncodeFrame failed (rc={rc})"
@@ -667,6 +716,8 @@ impl RawOpenH264Encoder {
             if nal_count == 0 || layer.pNalLengthInByte.is_null() || layer.pBsBuf.is_null() {
                 continue;
             }
+            // SAFETY: OpenH264 populates `pNalLengthInByte` with `iNalCount` valid `c_int` lengths
+            // inside `bit_stream_info`, remaining valid until the next `EncodeFrame` or drop.
             let nal_lens = unsafe { std::slice::from_raw_parts(layer.pNalLengthInByte, nal_count) };
             let bytes: usize = nal_lens.iter().map(|&n| n.max(0) as usize).sum();
             *layer_size = bytes;
@@ -679,6 +730,8 @@ impl RawOpenH264Encoder {
                 continue;
             }
             let layer = &self.bit_stream_info.sLayerInfo[idx];
+            // SAFETY: `pBsBuf` is non-null (verified above) and holds at least `bytes` encoded
+            // Annex-B bytes (sum of `pNalLengthInByte`) until the next `EncodeFrame` or drop.
             let slice = unsafe { std::slice::from_raw_parts(layer.pBsBuf, bytes) };
             out_annex_b.extend_from_slice(slice);
         }
@@ -691,6 +744,8 @@ impl RawOpenH264Encoder {
 
 impl Drop for RawOpenH264Encoder {
     fn drop(&mut self) {
+        // SAFETY: `self.encoder_ptr` was allocated by `WelsCreateSVCEncoder` and is destroyed once
+        // here after optional `uninitialize`.
         unsafe {
             if self.initialized {
                 let _ = (self.uninitialize)(self.encoder_ptr);
@@ -715,16 +770,22 @@ pub struct H264VideoEncoder {
 }
 
 impl H264VideoEncoder {
+    /// Creates a new `OpenH264` software VBR encoder with the requested FPS and bitrate bounds.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if the underlying `OpenH264` encoder cannot be instantiated.
     pub fn new(fps: u8, bitrate_bps: u32, max_bitrate_bps: u32) -> Result<Self, MediaError> {
         let clamped_fps = fps.clamp(1, 60);
-        let clamped_bps = bitrate_bps.clamp(200_000, 30_000_000);
-        let clamped_max = max_bitrate_bps.max(clamped_bps).clamp(200_000, 35_000_000);
+        let clamped_bitrate = bitrate_bps.clamp(200_000, 30_000_000);
+        let clamped_max = max_bitrate_bps
+            .max(clamped_bitrate)
+            .clamp(200_000, 35_000_000);
         let encoder = RawOpenH264Encoder::new()?;
 
         Ok(Self {
             encoder,
             fps: clamped_fps,
-            bitrate_bps: clamped_bps,
+            bitrate_bps: clamped_bitrate,
             max_bitrate_bps: clamped_max,
             frame_count: 0,
             last_ts_ms: None,
@@ -744,6 +805,8 @@ impl H264VideoEncoder {
             iLayer: SPATIAL_LAYER_ALL,
             iBitrate: self.max_bitrate_bps as i32,
         };
+        // SAFETY: `max_info` and `target_info` are initialized `SBitrateInfo` structs matching the
+        // C type expected by `ENCODER_OPTION_MAX_BITRATE` and `ENCODER_OPTION_BITRATE`.
         let (rc1, rc2) = unsafe {
             if self.bitrate_bps >= prev_target {
                 let r1 = self.encoder.set_option(
@@ -778,10 +841,13 @@ impl H264VideoEncoder {
         }
     }
 
+    /// Requests that the next encoded frame be emitted as an IDR keyframe.
     pub fn request_keyframe(&mut self) {
         self.force_next_idr = true;
     }
 
+    /// Returns the most recently converted planar I420 scratch buffer.
+    #[must_use]
     pub fn last_yuv420p(&self) -> &[u8] {
         &self.yuv_scratch
     }
@@ -845,6 +911,10 @@ impl H264VideoEncoder {
         Ok(is_keyframe)
     }
 
+    /// Encodes a tightly-packed RGBA frame into an H.264 Annex-B access unit.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if color conversion or encoding fails.
     pub fn encode_rgba(
         &mut self,
         rgba: &[u8],
@@ -857,6 +927,10 @@ impl H264VideoEncoder {
         Ok(out.to_vec())
     }
 
+    /// Encodes a tightly-packed BGRA frame into an H.264 Annex-B access unit.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if color conversion or encoding fails.
     pub fn encode_bgra(
         &mut self,
         bgra: &[u8],
@@ -877,11 +951,26 @@ impl VideoEncoder for H264VideoEncoder {
         out_annex_b: &mut BytesMut,
     ) -> Result<bool, MediaError> {
         if frame.is_bgra {
-            bgra_to_yuv420p_into(&frame.rgba, frame.width, frame.height, &mut self.yuv_scratch)?;
+            bgra_to_yuv420p_into(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                &mut self.yuv_scratch,
+            )?;
         } else {
-            rgba_to_yuv420p_into(&frame.rgba, frame.width, frame.height, &mut self.yuv_scratch)?;
+            rgba_to_yuv420p_into(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                &mut self.yuv_scratch,
+            )?;
         }
-        self.encode_yuv_scratch_into(frame.width, frame.height, Some(frame.timestamp_us), out_annex_b)
+        self.encode_yuv_scratch_into(
+            frame.width,
+            frame.height,
+            Some(frame.timestamp_us),
+            out_annex_b,
+        )
     }
 
     fn request_keyframe(&mut self) {
@@ -891,8 +980,8 @@ impl VideoEncoder for H264VideoEncoder {
     fn set_bitrate(&mut self, target_bps: u32, max_bps: u32) -> Result<(), MediaError> {
         let clamped_target = target_bps.clamp(200_000, 30_000_000);
         let clamped_max = max_bps.max(clamped_target).clamp(200_000, 35_000_000);
-        let target_diff = (clamped_target as i64 - self.bitrate_bps as i64).unsigned_abs();
-        let max_diff = (clamped_max as i64 - self.max_bitrate_bps as i64).unsigned_abs();
+        let target_diff = (i64::from(clamped_target) - i64::from(self.bitrate_bps)).unsigned_abs();
+        let max_diff = (i64::from(clamped_max) - i64::from(self.max_bitrate_bps)).unsigned_abs();
         if target_diff * 20 <= u64::from(self.bitrate_bps.max(1))
             && max_diff * 20 <= u64::from(self.max_bitrate_bps.max(1))
         {
@@ -921,6 +1010,7 @@ impl VideoEncoder for H264VideoEncoder {
             return Ok(());
         }
         let mut fps_f32 = f32::from(clamped);
+        // SAFETY: `fps_f32` is an initialized `f32` matching `ENCODER_OPTION_FRAME_RATE`.
         let rc = unsafe {
             self.encoder.set_option(
                 ENCODER_OPTION_FRAME_RATE,
@@ -940,7 +1030,10 @@ impl VideoEncoder for H264VideoEncoder {
 
 /// Creates the best available video encoder for the target mode:
 /// - `<= 5 FPS` ("Texto Nítido"): dedicated 4:4:4 dirty-tile lossless/near-lossless encoder.
-/// - `15/30/60 FPS`: Hardware H.264 MFT on Windows or multi-slice OpenH264 fallback.
+/// - `15/30/60 FPS`: Hardware H.264 MFT on Windows or multi-slice `OpenH264` fallback.
+///
+/// # Errors
+/// Returns [`MediaError::Codec`] if initializing the selected encoder backend fails.
 pub fn create_best_video_encoder(
     fps: u8,
     bitrate_bps: u32,
@@ -976,6 +1069,10 @@ pub struct H264VideoDecoder {
 }
 
 impl H264VideoDecoder {
+    /// Creates a new `OpenH264` software decoder.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if initializing the `OpenH264` decoder fails.
     pub fn new() -> Result<Self, MediaError> {
         let cfg = DecoderConfig::new();
         let decoder = Decoder::with_api_config(OpenH264API::from_source(), cfg)
@@ -983,6 +1080,10 @@ impl H264VideoDecoder {
         Ok(Self { decoder })
     }
 
+    /// Decodes an H.264 Annex-B access unit into tightly-packed planar I420 (`YUV420p`).
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if decoding fails.
     pub fn decode_annex_b_yuv(
         &mut self,
         annex_b: &[u8],
@@ -1002,15 +1103,19 @@ impl H264VideoDecoder {
         let uv_len = y_len / 4;
         let mut out = vec![0u8; y_len + uv_len * 2];
         let (y_stride, u_stride, v_stride) = yuv.strides();
-        let (y_dst, uv_dst) = out.split_at_mut(y_len);
-        let (u_dst, v_dst) = uv_dst.split_at_mut(uv_len);
+        let (luma_dst, chroma_dst) = out.split_at_mut(y_len);
+        let (blue_chroma_dst, red_chroma_dst) = chroma_dst.split_at_mut(uv_len);
 
-        copy_strided_plane(yuv.y(), y_stride, y_dst, width, height);
-        copy_strided_plane(yuv.u(), u_stride, u_dst, width / 2, height / 2);
-        copy_strided_plane(yuv.v(), v_stride, v_dst, width / 2, height / 2);
+        copy_strided_plane(yuv.y(), y_stride, luma_dst, width, height);
+        copy_strided_plane(yuv.u(), u_stride, blue_chroma_dst, width / 2, height / 2);
+        copy_strided_plane(yuv.v(), v_stride, red_chroma_dst, width / 2, height / 2);
         Ok(Some((width as u32, height as u32, out)))
     }
 
+    /// Decodes an H.264 Annex-B access unit into tightly-packed RGBA pixels.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if decoding fails.
     pub fn decode_annex_b(
         &mut self,
         annex_b: &[u8],
@@ -1018,6 +1123,10 @@ impl H264VideoDecoder {
         self.decode_annex_b_32bpp(annex_b, false)
     }
 
+    /// Decodes an H.264 Annex-B access unit into tightly-packed BGRA pixels.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::Codec`] if decoding fails.
     pub fn decode_annex_b_bgra(
         &mut self,
         annex_b: &[u8],
@@ -1041,17 +1150,19 @@ impl H264VideoDecoder {
         if width < 2 || height < 2 {
             return Ok(None);
         }
+        let (y_stride, u_stride, v_stride) = yuv.strides();
         let mut out = vec![0u8; width * height * 4];
-        yuv420p_to_32bpp(
-            yuv.y(),
-            yuv.u(),
-            yuv.v(),
-            width,
-            height,
-            yuv.strides(),
-            &mut out,
-            bgra,
-        );
+        let planar = YuvPlanarImage {
+            y_plane: yuv.y(),
+            y_stride: y_stride as u32,
+            u_plane: yuv.u(),
+            u_stride: u_stride as u32,
+            v_plane: yuv.v(),
+            v_stride: v_stride as u32,
+            width: width as u32,
+            height: height as u32,
+        };
+        yuv420p_to_32bpp(&planar, &mut out, bgra);
         Ok(Some((width as u32, height as u32, out)))
     }
 }
@@ -1092,17 +1203,24 @@ fn copy_strided_plane(
 /// UI-facing metadata about an enumerable capture target (human label and source pixel size).
 #[derive(Debug, Clone)]
 pub struct CaptureSourceInfo {
+    /// Underlying OS capture target identifier.
     pub target: CaptureTarget,
+    /// User-friendly display label suitable for picker lists.
     pub display_label: String,
+    /// Detected physical source dimensions `(width, height)`, when available.
     pub source_dims: Option<(u32, u32)>,
 }
 
 /// Captured thumbnail paired with true source dimensions.
 #[derive(Debug, Clone)]
 pub struct PreviewCapture {
+    /// Thumbnail width in pixels.
     pub preview_width: u32,
+    /// Thumbnail height in pixels.
     pub preview_height: u32,
+    /// Original unscaled source dimensions `(width, height)`.
     pub source_dims: (u32, u32),
+    /// Tightly-packed BGRA pixel buffer for the thumbnail.
     pub bgra: Vec<u8>,
 }
 
@@ -1165,6 +1283,9 @@ fn query_window_dims(window: &xcap::Window) -> Option<(u32, u32)> {
 }
 
 /// Enumerates monitors, application windows, and Wayland portal (when applicable) with UI metadata.
+///
+/// # Errors
+/// Returns [`MediaError`] if source enumeration fails critically.
 pub fn list_capture_sources() -> Result<Vec<CaptureSourceInfo>, MediaError> {
     let mut sources = Vec::new();
 
@@ -1279,6 +1400,9 @@ pub fn list_capture_sources() -> Result<Vec<CaptureSourceInfo>, MediaError> {
 }
 
 /// Enumerates monitors, application windows, and Wayland portal (when applicable).
+///
+/// # Errors
+/// Returns [`MediaError`] if source enumeration fails critically.
 pub fn list_capture_targets() -> Result<Vec<CaptureTarget>, MediaError> {
     Ok(list_capture_sources()?
         .into_iter()
@@ -1318,19 +1442,21 @@ pub(crate) fn is_captured_process_alive(pid: u32) -> bool {
 pub(crate) fn matches_window_candidate(
     target_id: u32,
     target_title: &str,
-    target_pid: u32,
+    target_process_id: u32,
     cand_id: u32,
     cand_title: &str,
-    cand_pid: u32,
+    cand_process_id: u32,
 ) -> bool {
-    if target_pid > 0 {
-        if cand_pid > 0 && cand_pid != target_pid {
+    if target_process_id > 0 {
+        if cand_process_id > 0 && cand_process_id != target_process_id {
             return false;
         }
         if cand_id == target_id {
             return true;
         }
-        return cand_pid == target_pid && !target_title.is_empty() && cand_title == target_title;
+        return cand_process_id == target_process_id
+            && !target_title.is_empty()
+            && cand_title == target_title;
     }
     cand_id == target_id
 }
@@ -1347,15 +1473,16 @@ fn extract_window_pid_linux(window: &xcap::Window) -> u32 {
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for entry in entries.flatten() {
             if let Ok(file_name) = entry.file_name().into_string()
-                && let Ok(pid) = file_name.parse::<u32>() {
-                    let comm_path = entry.path().join("comm");
-                    if let Ok(comm) = std::fs::read_to_string(comm_path) {
-                        let comm_clean = comm.trim().to_lowercase();
-                        if comm_clean == app_name || app_name.contains(&comm_clean) {
-                            return pid;
-                        }
+                && let Ok(pid) = file_name.parse::<u32>()
+            {
+                let comm_path = entry.path().join("comm");
+                if let Ok(comm) = std::fs::read_to_string(comm_path) {
+                    let comm_clean = comm.trim().to_lowercase();
+                    if comm_clean == app_name || app_name.contains(&comm_clean) {
+                        return pid;
                     }
                 }
+            }
         }
     }
     0
@@ -1384,7 +1511,13 @@ enum FrameSample {
         bytes: SharedFrameBuffer,
         is_bgra: bool,
     },
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "windows"),
+        expect(
+            dead_code,
+            reason = "Unchanged frame samples are emitted by Windows DXGI/WGC capture backends"
+        )
+    )]
     Unchanged,
 }
 
@@ -1396,7 +1529,9 @@ impl ResolvedCaptureTarget {
             )),
             CaptureTarget::Monitor { id, name } => {
                 let monitors = std::panic::catch_unwind(xcap::Monitor::all)
-                    .map_err(|_| MediaError::VideoCapture("xcap Monitor::all panicked".to_string()))?
+                    .map_err(|_| {
+                        MediaError::VideoCapture("xcap Monitor::all panicked".to_string())
+                    })?
                     .map_err(|e| MediaError::VideoCapture(format!("Monitor::all failed: {e}")))?;
 
                 let monitor = monitors
@@ -1404,7 +1539,9 @@ impl ResolvedCaptureTarget {
                     .find(|m| {
                         m.id().is_ok_and(|mid| mid == *id)
                             || (!name.is_empty()
-                                && m.name().as_deref().is_ok_and(|mname| mname == name.as_str()))
+                                && m.name()
+                                    .as_deref()
+                                    .is_ok_and(|mname| mname == name.as_str()))
                     })
                     .ok_or_else(|| {
                         MediaError::SourceNotFound(format!("Monitor id={id} ({name}) not found"))
@@ -1415,7 +1552,9 @@ impl ResolvedCaptureTarget {
                     let dxgi = match DxgiMonitorDuplicator::new(*id, name) {
                         Ok(d) => Some(d),
                         Err(err) => {
-                            warn!("DXGI Desktop Duplication unavailable ({err}), using xcap monitor fallback");
+                            warn!(
+                                "DXGI Desktop Duplication unavailable ({err}), using xcap monitor fallback"
+                            );
                             None
                         }
                     };
@@ -1445,18 +1584,29 @@ impl ResolvedCaptureTarget {
                 #[cfg(not(target_os = "windows"))]
                 {
                     let windows = std::panic::catch_unwind(xcap::Window::all)
-                        .map_err(|_| MediaError::VideoCapture("xcap Window::all panicked".to_string()))?
-                        .map_err(|e| MediaError::VideoCapture(format!("Window::all failed: {e}")))?;
+                        .map_err(|_| {
+                            MediaError::VideoCapture("xcap Window::all panicked".to_string())
+                        })?
+                        .map_err(|e| {
+                            MediaError::VideoCapture(format!("Window::all failed: {e}"))
+                        })?;
 
                     let window = windows
                         .into_iter()
                         .find(|w| {
-                            let Ok(wid) = w.id() else {
+                            let Ok(win_id) = w.id() else {
                                 return false;
                             };
                             let wtitle = w.title().unwrap_or_default();
-                            let wpid = extract_window_pid_linux(w);
-                            matches_window_candidate(*id, title, *pid, wid, &wtitle, wpid)
+                            let win_process_id = extract_window_pid_linux(w);
+                            matches_window_candidate(
+                                *id,
+                                title,
+                                *pid,
+                                win_id,
+                                &wtitle,
+                                win_process_id,
+                            )
                         })
                         .ok_or_else(|| {
                             MediaError::SourceNotFound(format!(
@@ -1495,14 +1645,18 @@ impl ResolvedCaptureTarget {
                         }
                         Ok(CapturePoll::Unchanged) => return Ok(FrameSample::Unchanged),
                         Err(err) => {
-                            tracing::debug!("DXGI capture poll error ({err}); falling back to xcap");
+                            tracing::debug!(
+                                "DXGI capture poll error ({err}); falling back to xcap"
+                            );
                         }
                     }
                 }
                 let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     xcap_monitor.capture_image()
                 }))
-                .map_err(|_| MediaError::VideoCapture("Monitor::capture_image panicked".to_string()))?
+                .map_err(|_| {
+                    MediaError::VideoCapture("Monitor::capture_image panicked".to_string())
+                })?
                 .map_err(|e| MediaError::VideoCapture(format!("Monitor capture failed: {e}")))?;
                 let (source_width, source_height) = (img.width(), img.height());
                 let (w, h, rgba) = scale_owned_pixel_buffer_pooled(
@@ -1528,7 +1682,9 @@ impl ResolvedCaptureTarget {
                 let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     monitor.capture_image()
                 }))
-                .map_err(|_| MediaError::VideoCapture("Monitor::capture_image panicked".to_string()))?
+                .map_err(|_| {
+                    MediaError::VideoCapture("Monitor::capture_image panicked".to_string())
+                })?
                 .map_err(|e| MediaError::VideoCapture(format!("Monitor capture failed: {e}")))?;
                 let (source_width, source_height) = (img.width(), img.height());
                 let (w, h, rgba) = scale_owned_pixel_buffer_pooled(
@@ -1572,7 +1728,9 @@ impl ResolvedCaptureTarget {
                 let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     window.capture_image()
                 }))
-                .map_err(|_| MediaError::VideoCapture("Window::capture_image panicked".to_string()))?
+                .map_err(|_| {
+                    MediaError::VideoCapture("Window::capture_image panicked".to_string())
+                })?
                 .map_err(|e| MediaError::VideoCapture(format!("Window capture failed: {e}")))?;
                 let (source_width, source_height) = (img.width(), img.height());
                 let (w, h, rgba) = scale_owned_pixel_buffer_pooled(
@@ -1598,6 +1756,9 @@ impl ResolvedCaptureTarget {
 }
 
 /// Captures a single 720p BGRA thumbnail alongside the original source resolution.
+///
+/// # Errors
+/// Returns [`MediaError`] if the capture target cannot be resolved or no frame is available.
 pub fn capture_preview_with_source(target: &CaptureTarget) -> Result<PreviewCapture, MediaError> {
     if matches!(target, CaptureTarget::PortalWayland) {
         return Err(MediaError::VideoCapture(
@@ -1634,16 +1795,21 @@ pub fn capture_preview_with_source(target: &CaptureTarget) -> Result<PreviewCapt
 }
 
 /// Captures a single 720p BGRA thumbnail directly usable by GPUI `RenderImage`.
+///
+/// # Errors
+/// Returns [`MediaError`] if the capture target cannot be resolved or no frame is available.
 pub fn capture_preview_bgra(target: &CaptureTarget) -> Result<(u32, u32, Vec<u8>), MediaError> {
     let cap = capture_preview_with_source(target)?;
     Ok((cap.preview_width, cap.preview_height, cap.bgra))
 }
 
-/// Native OS screen/window capturer (DXGI/WGC on Windows, Portal PipeWire + xcap on Linux).
+/// Native OS screen/window capturer (DXGI/WGC on Windows, Portal `PipeWire` + `xcap` on Linux).
 #[derive(Debug, Clone, Default)]
 pub struct NativeVideoCapturer;
 
 impl NativeVideoCapturer {
+    /// Creates a new native video capturer instance.
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
@@ -1661,14 +1827,11 @@ impl VideoCapturer for NativeVideoCapturer {
         #[cfg(target_os = "linux")]
         if matches!(target, CaptureTarget::PortalWayland) {
             return crate::media::capture_lin::start_wayland_portal_capture(
-                resolution,
-                fps,
-                tx,
-                cancel,
+                resolution, fps, tx, cancel,
             );
         }
 
-        let clamped_fps = fps.clamp(1, 60) as u64;
+        let clamped_fps = u64::from(fps.clamp(1, 60));
         let frame_interval = Duration::from_micros(1_000_000 / clamped_fps);
 
         std::thread::Builder::new()
@@ -1688,7 +1851,7 @@ impl VideoCapturer for NativeVideoCapturer {
                 let start = Instant::now();
                 let mut next_tick = Instant::now() + frame_interval;
                 let mut last_frame: Option<(u32, u32, SharedFrameBuffer, bool)> = None;
-                let mut last_sent_at = Instant::now() - Duration::from_secs(1);
+                let mut last_sent_at: Option<Instant> = None;
                 let mut consecutive_window_errors: u32 = 0;
                 let mut first_window_error_at: Option<Instant> = None;
 
@@ -1741,7 +1904,7 @@ impl VideoCapturer for NativeVideoCapturer {
                         }) => {
                             consecutive_window_errors = 0;
                             first_window_error_at = None;
-                            last_sent_at = Instant::now();
+                            last_sent_at = Some(Instant::now());
                             last_frame = Some((width, height, bytes.clone(), is_bgra));
                             let frame = RawVideoFrame {
                                 width,
@@ -1761,9 +1924,9 @@ impl VideoCapturer for NativeVideoCapturer {
                             consecutive_window_errors = 0;
                             first_window_error_at = None;
                             // Avoid cloning/re-encoding identical frames 60x/s; emit 2Hz keepalive max.
-                            if last_sent_at.elapsed() >= Duration::from_millis(500)
+                            if last_sent_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
                                 && let Some((w, h, ref bytes, is_bgra)) = last_frame {
-                                    last_sent_at = Instant::now();
+                                    last_sent_at = Some(Instant::now());
                                     let frame = RawVideoFrame {
                                         width: w,
                                         height: h,
@@ -1858,25 +2021,28 @@ mod tests {
         let mut bgra = MockVideoCapturer::generate_smpte_bars(width, height, 0);
         rgba_to_bgra_in_place(&mut bgra);
 
-        let mut encoder = H264VideoEncoder::new(60, 6_000_000, 7_000_000).expect("init H264 encoder");
+        let mut encoder =
+            H264VideoEncoder::new(60, 6_000_000, 7_000_000).expect("init H264 encoder");
         let mut decoder = H264VideoDecoder::new().expect("init H264 decoder");
 
         let annex_b = encoder
             .encode_bgra(&bgra, width, height)
             .expect("encode BGRA");
-        assert!(!annex_b.is_empty());
+        assert_ne!(annex_b, [] as [u8; 0]);
         assert!(is_h264_keyframe(&annex_b));
 
-        let decoded = decoder
+        let first_frame = decoder
             .decode_annex_b_bgra(&annex_b)
             .expect("decode BGRA")
             .expect("frame produced");
-        assert_eq!((decoded.0, decoded.1), (width, height));
-        assert_eq!(decoded.2.len(), (width * height * 4) as usize);
+        assert_eq!((first_frame.0, first_frame.1), (width, height));
+        assert_eq!(first_frame.2.len(), (width * height * 4) as usize);
 
         // Request an explicit keyframe
         encoder.request_keyframe();
-        let kf = encoder.encode_bgra(&bgra, width, height).expect("encode kf");
+        let kf = encoder
+            .encode_bgra(&bgra, width, height)
+            .expect("encode kf");
         assert!(is_h264_keyframe(&kf));
 
         // Resize mid-stream
@@ -1901,20 +2067,27 @@ mod tests {
         let mut bgra = MockVideoCapturer::generate_smpte_bars(width, height, 1);
         rgba_to_bgra_in_place(&mut bgra);
 
-        let mut encoder = H264VideoEncoder::new(60, 6_166_000, 7_000_000).expect("init H264 encoder");
+        let mut encoder =
+            H264VideoEncoder::new(60, 6_166_000, 7_000_000).expect("init H264 encoder");
         let mut decoder = H264VideoDecoder::new().expect("init H264 decoder");
 
         // Frame 0: initial IDR
-        let f0 = encoder.encode_bgra(&bgra, width, height).expect("encode f0");
+        let f0 = encoder
+            .encode_bgra(&bgra, width, height)
+            .expect("encode f0");
         assert!(is_h264_keyframe(&f0));
         assert!(decoder.decode_annex_b_bgra(&f0).expect("dec f0").is_some());
 
         // Adjust VBR range and target FPS down in-place without recreating or forcing IDR
-        encoder.set_bitrate(2_800_000, 4_500_000).expect("set lower bitrate");
+        encoder
+            .set_bitrate(2_800_000, 4_500_000)
+            .expect("set lower bitrate");
         encoder.set_target_fps(30).expect("set lower fps");
 
-        let f1 = encoder.encode_bgra(&bgra, width, height).expect("encode f1");
-        assert!(!f1.is_empty());
+        let f1 = encoder
+            .encode_bgra(&bgra, width, height)
+            .expect("encode f1");
+        assert_ne!(f1, [] as [u8; 0]);
         assert!(
             !is_h264_keyframe(&f1),
             "In-place bitrate/FPS update should keep P-frame continuity without IDR burst"
@@ -1922,8 +2095,12 @@ mod tests {
         assert!(decoder.decode_annex_b_bgra(&f1).expect("dec f1").is_some());
 
         // Raise bitrate back up
-        encoder.set_bitrate(7_000_000, 7_000_000).expect("raise bitrate");
-        let f2 = encoder.encode_bgra(&bgra, width, height).expect("encode f2");
+        encoder
+            .set_bitrate(7_000_000, 7_000_000)
+            .expect("raise bitrate");
+        let f2 = encoder
+            .encode_bgra(&bgra, width, height)
+            .expect("encode f2");
         assert!(!is_h264_keyframe(&f2));
         assert!(decoder.decode_annex_b_bgra(&f2).expect("dec f2").is_some());
 
@@ -1934,9 +2111,16 @@ mod tests {
         assert_eq!(usage_type_for_fps(60), CAMERA_VIDEO_REAL_TIME);
         let mut reader_enc = H264VideoEncoder::new(5, 800_000, 900_000).expect("init 5fps encoder");
         assert_eq!(reader_enc.keyframe_interval, 12);
-        let rf0 = reader_enc.encode_bgra(&bgra, width, height).expect("encode 5fps f0");
+        let rf0 = reader_enc
+            .encode_bgra(&bgra, width, height)
+            .expect("encode 5fps f0");
         assert!(is_h264_keyframe(&rf0));
-        assert!(decoder.decode_annex_b_bgra(&rf0).expect("dec 5fps f0").is_some());
+        assert!(
+            decoder
+                .decode_annex_b_bgra(&rf0)
+                .expect("dec 5fps f0")
+                .is_some()
+        );
     }
 
     #[test]
@@ -1944,24 +2128,27 @@ mod tests {
         let width = 1280u32;
         let height = 720u32;
         let bgra = vec![128u8; (width * height * 4) as usize];
-        let expected_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4) as u16)
-            .unwrap_or(2);
+        let expected_threads =
+            std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4) as u16);
 
         let mut enc60 = H264VideoEncoder::new(60, 3_500_000, 4_000_000).expect("init 60fps");
         let mut out = BytesMut::new();
         let frame = RawVideoFrame {
             width,
             height,
-            rgba: bgra.clone().into(),
+            rgba: bgra.into(),
             is_bgra: true,
             timestamp_us: 0,
         };
-        let is_kf0 = enc60.encode_frame_into(&frame, &mut out).expect("encode f0");
+        let is_kf0 = enc60
+            .encode_frame_into(&frame, &mut out)
+            .expect("encode f0");
         assert!(is_kf0);
         assert!(is_h264_keyframe(&out));
 
-        let params = enc60.current_enc_params().expect("read active SEncParamExt");
+        let params = enc60
+            .current_enc_params()
+            .expect("read active SEncParamExt");
         assert_eq!(params.iUsageType, CAMERA_VIDEO_REAL_TIME);
         assert!(!params.bEnableBackgroundDetection);
         assert_eq!(params.iMultipleThreadIdc, expected_threads);
@@ -1976,14 +2163,18 @@ mod tests {
 
         // Next frame should be a P-frame (O(1) keyframe flag agrees with Annex-B scan)
         out.clear();
-        let is_kf1 = enc60.encode_frame_into(&frame, &mut out).expect("encode f1");
+        let is_kf1 = enc60
+            .encode_frame_into(&frame, &mut out)
+            .expect("encode f1");
         assert!(!is_kf1);
         assert!(!is_h264_keyframe(&out));
 
         // 5 FPS reading mode keeps ScreenContentRealTime with multi-slice enabled too
         let mut enc5 = H264VideoEncoder::new(5, 800_000, 900_000).expect("init 5fps");
         out.clear();
-        let _ = enc5.encode_frame_into(&frame, &mut out).expect("encode 5fps");
+        let _ = enc5
+            .encode_frame_into(&frame, &mut out)
+            .expect("encode 5fps");
         let params5 = enc5.current_enc_params().expect("read 5fps SEncParamExt");
         assert_eq!(params5.iUsageType, SCREEN_CONTENT_REAL_TIME);
         assert!(!params5.bEnableBackgroundDetection);
@@ -2015,16 +2206,19 @@ mod tests {
         assert_eq!(restored.len(), bgra.len());
         let sample_px = ((h / 2) * w + (w / 14)) as usize * 4;
         for ch in 0..3 {
-            let diff = (i32::from(restored[sample_px + ch]) - i32::from(bgra[sample_px + ch])).abs();
+            let diff =
+                (i32::from(restored[sample_px + ch]) - i32::from(bgra[sample_px + ch])).abs();
             assert!(diff <= 6, "channel {ch} diff too high: {diff}");
         }
         assert_eq!(restored[sample_px + 3], 255);
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "Manual 1080p performance benchmark; run explicitly with --ignored"]
     fn bench_frame_generation_1080p() {
-        use shared_protocol::{VideoFrameHeader, VIDEO_FLAG_H264, VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN};
+        use shared_protocol::{
+            VIDEO_FLAG_H264, VIDEO_FLAG_KEYFRAME, VIDEO_HEADER_LEN, VideoFrameHeader,
+        };
 
         let w = 1920u32;
         let h = 1080u32;
@@ -2064,17 +2258,18 @@ mod tests {
         let y_len = (w * h) as usize;
         let uv_len = y_len / 4;
         let t0 = Instant::now();
+        let planar_bench = YuvPlanarImage {
+            y_plane: &i420[..y_len],
+            y_stride: w,
+            u_plane: &i420[y_len..y_len + uv_len],
+            u_stride: w / 2,
+            v_plane: &i420[y_len + uv_len..y_len + uv_len * 2],
+            v_stride: w / 2,
+            width: w,
+            height: h,
+        };
         for _ in 0..iters {
-            yuv420p_to_32bpp(
-                &i420[..y_len],
-                &i420[y_len..y_len + uv_len],
-                &i420[y_len + uv_len..y_len + uv_len * 2],
-                w as usize,
-                h as usize,
-                (w as usize, (w / 2) as usize, (w / 2) as usize),
-                &mut bgra_out,
-                true,
-            );
+            yuv420p_to_32bpp(&planar_bench, &mut bgra_out, true);
         }
         let i420_to_bgra_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
@@ -2129,7 +2324,9 @@ mod tests {
             .collect();
         // Warmup
         pkt_buf.resize(VIDEO_HEADER_LEN, 0);
-        let _ = enc60.encode_frame_into(&shared_frames[0], &mut pkt_buf).unwrap();
+        let _ = enc60
+            .encode_frame_into(&shared_frames[0], &mut pkt_buf)
+            .unwrap();
         pkt_buf.clear();
 
         let sender_id = uuid::Uuid::new_v4();
@@ -2155,7 +2352,9 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..iters {
             pkt_buf.resize(VIDEO_HEADER_LEN, 0);
-            let is_kf = enc60.encode_frame_into(&shared_frames[0], &mut pkt_buf).unwrap();
+            let is_kf = enc60
+                .encode_frame_into(&shared_frames[0], &mut pkt_buf)
+                .unwrap();
             let hdr = VideoFrameHeader {
                 sender_id,
                 frame_seq: (iters + i) as u32,
@@ -2185,15 +2384,26 @@ mod tests {
             .current_enc_params()
             .map_or(0, |p| p.iMultipleThreadIdc);
 
-        println!("=== 1080p Frame Generation Benchmark ({iters} frames, OpenH264 threads={active_threads}) ===");
+        println!(
+            "=== 1080p Frame Generation Benchmark ({iters} frames, OpenH264 threads={active_threads}) ==="
+        );
         println!("  BGRA -> I420 (SIMD)           : {yuv_i420_ms:.2} ms/frame");
         println!("  BGRA -> NV12 (SIMD)           : {yuv_nv12_ms:.2} ms/frame");
         println!("  I420 -> BGRA (SIMD viewer)    : {i420_to_bgra_ms:.2} ms/frame");
         println!("  1080p pooled passthrough      : {passthrough_ms:.2} ms/frame");
         println!("  1440p -> 1080p Bilinear pool  : {scale_1440_to_1080_ms:.2} ms/frame");
-        println!("  Full 1080p60 moving -> packet : {full_60_moving_ms:.2} ms/frame ({:.1} FPS max)", 1000.0 / full_60_moving_ms);
-        println!("  Full 1080p60 static -> packet : {full_60_static_ms:.2} ms/frame ({:.1} FPS max)", 1000.0 / full_60_static_ms);
-        println!("  Full 1080p5 Texto Nitido      : {full_5_ms:.2} ms/frame ({:.1} FPS max)", 1000.0 / full_5_ms);
+        println!(
+            "  Full 1080p60 moving -> packet : {full_60_moving_ms:.2} ms/frame ({:.1} FPS max)",
+            1000.0 / full_60_moving_ms
+        );
+        println!(
+            "  Full 1080p60 static -> packet : {full_60_static_ms:.2} ms/frame ({:.1} FPS max)",
+            1000.0 / full_60_static_ms
+        );
+        println!(
+            "  Full 1080p5 Texto Nitido      : {full_5_ms:.2} ms/frame ({:.1} FPS max)",
+            1000.0 / full_5_ms
+        );
     }
 
     #[tokio::test]
@@ -2242,10 +2452,7 @@ mod tests {
             format_monitor_display_label(1, "HDMI-1", Some("HDMI-1")),
             "Monitor 1 — HDMI-1"
         );
-        assert_eq!(
-            format_monitor_display_label(2, "", None),
-            "Monitor 2"
-        );
+        assert_eq!(format_monitor_display_label(2, "", None), "Monitor 2");
     }
 
     #[test]
@@ -2261,30 +2468,15 @@ mod tests {
         ));
         // Recreated window within the SAME PID matches exact title
         assert!(matches_window_candidate(
-            100,
-            "Game",
-            4242,
-            200,
-            "Game",
-            4242
+            100, "Game", 4242, 200, "Game", 4242
         ));
         // Never hijack another process's window just because title matches
         assert!(!matches_window_candidate(
-            100,
-            "Game",
-            4242,
-            200,
-            "Game",
-            9999
+            100, "Game", 4242, 200, "Game", 9999
         ));
         // Even if OS recycled ID, reject when PID differs
         assert!(!matches_window_candidate(
-            100,
-            "Game",
-            4242,
-            100,
-            "Game",
-            9999
+            100, "Game", 4242, 100, "Game", 9999
         ));
         // Unknown PID only matches exact window ID, never arbitrary title fallback
         assert!(matches_window_candidate(100, "Docs", 0, 100, "Docs", 0));
@@ -2299,9 +2491,13 @@ mod tests {
 
         #[cfg(not(target_os = "windows"))]
         {
-            assert!(parse_linux_proc_stat_alive("1234 (my (app) name) S 1 1 1 0 -1 0"));
+            assert!(parse_linux_proc_stat_alive(
+                "1234 (my (app) name) S 1 1 1 0 -1 0"
+            ));
             assert!(parse_linux_proc_stat_alive("1234 (game) R 1 1 1 0 -1 0"));
-            assert!(!parse_linux_proc_stat_alive("1234 (my (app) name) Z 1 1 1 0 -1 0"));
+            assert!(!parse_linux_proc_stat_alive(
+                "1234 (my (app) name) Z 1 1 1 0 -1 0"
+            ));
             assert!(!parse_linux_proc_stat_alive("1234 (game) X 1 1 1 0 -1 0"));
             assert!(!parse_linux_proc_stat_alive("malformed"));
         }

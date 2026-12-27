@@ -1,24 +1,28 @@
-use std::sync::atomic::Ordering;
+//! Per-connection QUIC session handler dispatching control messages, video `UniStream`s,
+//! and Opus audio datagrams.
+
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use bytes::Bytes;
 use quinn::{Connection, RecvStream, SendStream};
 use shared_protocol::{
-    decode_control_payload, encode_control_frame, AudioPacketHeader, ClientControl,
-    ControlErrorCode, PeerId, ServerControl, VideoFrameHeader, AUDIO_HEADER_LEN,
-    MAX_AUDIO_PACKET_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, MEDIA_KIND_AUDIO,
-    MEDIA_KIND_VIDEO, PROTOCOL_VERSION, VIDEO_HEADER_LEN,
+    AUDIO_HEADER_LEN, AudioPacketHeader, ClientControl, ControlErrorCode, MAX_AUDIO_PACKET_BYTES,
+    MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, MEDIA_KIND_AUDIO, MEDIA_KIND_VIDEO,
+    PROTOCOL_VERSION, PeerId, ServerControl, VIDEO_HEADER_LEN, VideoFrameHeader,
+    decode_control_payload, encode_control_frame,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 use uuid::Uuid;
 
+use crate::error::SfuError;
 use crate::state::{ConnectedPeer, OutboundMedia, SfuState};
 
-pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
+/// Runs the full lifecycle of an accepted QUIC client connection until disconnect.
+pub(crate) async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
     let remote = conn.remote_address();
     let (mut ctrl_send, mut ctrl_recv) = match conn.accept_bi().await {
         Ok(streams) => streams,
@@ -37,37 +41,34 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
         }
     };
 
-    let (nickname, auth_token) = match hello {
-        ClientControl::Hello {
-            protocol_version,
-            nickname,
-            auth_token,
-        } => {
-            if protocol_version != PROTOCOL_VERSION {
-                reject_with_error(
-                    &conn,
-                    &mut ctrl_send,
-                    ControlErrorCode::ProtocolMismatch,
-                    format!(
-                        "Protocol version mismatch: server={PROTOCOL_VERSION}, client={protocol_version}"
-                    ),
-                )
-                .await;
-                return;
-            }
-            (nickname, auth_token)
-        }
-        _ => {
-            reject_with_error(
-                &conn,
-                &mut ctrl_send,
-                ControlErrorCode::BadRequest,
-                "Expected Hello as first control message".to_string(),
-            )
-            .await;
-            return;
-        }
+    let ClientControl::Hello {
+        protocol_version,
+        nickname,
+        auth_token,
+    } = hello
+    else {
+        reject_with_error(
+            &conn,
+            &mut ctrl_send,
+            ControlErrorCode::BadRequest,
+            "Expected Hello as first control message".to_string(),
+        )
+        .await;
+        return;
     };
+
+    if protocol_version != PROTOCOL_VERSION {
+        reject_with_error(
+            &conn,
+            &mut ctrl_send,
+            ControlErrorCode::ProtocolMismatch,
+            format!(
+                "Protocol version mismatch: server={PROTOCOL_VERSION}, client={protocol_version}"
+            ),
+        )
+        .await;
+        return;
+    }
 
     if !state.verify_auth_token(auth_token.as_deref()) {
         reject_with_error(
@@ -96,9 +97,14 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
     let peer = Arc::new(peer_raw);
     state.register_peer(Arc::clone(&peer));
 
-    if write_control_message(&mut ctrl_send, &ServerControl::Welcome { local_peer_id: peer_id })
-        .await
-        .is_err()
+    if write_control_message(
+        &mut ctrl_send,
+        &ServerControl::Welcome {
+            local_peer_id: peer_id,
+        },
+    )
+    .await
+    .is_err()
     {
         state.remove_peer(peer_id);
         return;
@@ -113,7 +119,7 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
     let ctrl_writer = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel_ctrl_w.cancelled() => break,
+                () = cancel_ctrl_w.cancelled() => break,
                 maybe_msg = ctrl_rx.recv() => {
                     let Some(msg) = maybe_msg else { break };
                     if write_control_message(&mut ctrl_send, &msg).await.is_err() {
@@ -132,7 +138,7 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
     let video_writer = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel_vid_w.cancelled() => break,
+                () = cancel_vid_w.cancelled() => break,
                 maybe_item = video_rx.recv() => {
                     let Some(OutboundMedia::Video { packet, .. }) = maybe_item else { break };
                     let started = Instant::now();
@@ -160,7 +166,7 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = cancel_mon.cancelled() => break,
+                () = cancel_mon.cancelled() => break,
                 _ = tick.tick() => {
                     let path = conn_mon.stats().path;
                     let lost_delta = path.lost_packets.saturating_sub(prev_stats.lost_packets);
@@ -195,17 +201,14 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
     let audio_writer = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel_aud_w.cancelled() => break,
+                () = cancel_aud_w.cancelled() => break,
                 maybe_item = audio_rx.recv() => {
                     let Some(OutboundMedia::Audio { packet, .. }) = maybe_item else { break };
-                    match conn_aud_w.send_datagram(packet.clone()) {
-                        Ok(()) => {}
-                        Err(_) => {
-                            if let Ok(mut stream) = conn_aud_w.open_uni().await {
-                                let _ = stream.write_all(&packet).await;
-                                let _ = stream.finish();
-                            }
-                        }
+                    if conn_aud_w.send_datagram(packet.clone()).is_err()
+                        && let Ok(mut stream) = conn_aud_w.open_uni().await
+                    {
+                        let _ = stream.write_all(&packet).await;
+                        let _ = stream.finish();
                     }
                 }
             }
@@ -219,7 +222,7 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
     let uni_reader = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel_uni_r.cancelled() => break,
+                () = cancel_uni_r.cancelled() => break,
                 accept_res = conn_uni_r.accept_uni() => {
                     let Ok(mut recv) = accept_res else { break };
                     let state_inner = Arc::clone(&state_uni_r);
@@ -232,21 +235,23 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
                         match raw[0] {
                             MEDIA_KIND_VIDEO => {
                                 if let Ok((hdr, _)) = VideoFrameHeader::decode(&raw)
-                                    && hdr.sender_id == peer_id {
-                                        state_inner.forward_video(
-                                            peer_id,
-                                            hdr.is_keyframe(),
-                                            Bytes::from(raw),
-                                        );
-                                    }
+                                    && hdr.sender_id == peer_id
+                                {
+                                    state_inner.forward_video(
+                                        peer_id,
+                                        hdr.is_keyframe(),
+                                        &Bytes::from(raw),
+                                    );
+                                }
                             }
                             MEDIA_KIND_AUDIO
                                 if raw.len() <= MAX_AUDIO_PACKET_BYTES + AUDIO_HEADER_LEN =>
                             {
                                 if let Ok((hdr, _)) = AudioPacketHeader::decode(&raw)
-                                    && hdr.sender_id == peer_id {
-                                        state_inner.forward_audio(peer_id, Bytes::from(raw));
-                                    }
+                                    && hdr.sender_id == peer_id
+                                {
+                                    state_inner.forward_audio(peer_id, &Bytes::from(raw));
+                                }
                             }
                             _ => {}
                         }
@@ -263,13 +268,14 @@ pub async fn handle_quic_connection(conn: Connection, state: Arc<SfuState>) {
     let dg_reader = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel_dg_r.cancelled() => break,
+                () = cancel_dg_r.cancelled() => break,
                 dg_res = conn_dg_r.read_datagram() => {
                     let Ok(bytes) = dg_res else { break };
                     if let Ok((hdr, _)) = AudioPacketHeader::decode(&bytes)
-                        && hdr.sender_id == peer_id {
-                            state_dg_r.forward_audio(peer_id, bytes);
-                        }
+                        && hdr.sender_id == peer_id
+                    {
+                        state_dg_r.forward_audio(peer_id, &bytes);
+                    }
                 }
             }
         }
@@ -348,16 +354,19 @@ fn handle_client_control(
     }
 }
 
-async fn read_control_message(recv: &mut RecvStream) -> Result<Option<ClientControl>> {
+async fn read_control_message(recv: &mut RecvStream) -> Result<Option<ClientControl>, SfuError> {
     let mut len_buf = [0u8; 4];
     match recv.read_exact(&mut len_buf).await {
         Ok(()) => {}
         Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(SfuError::StreamRead(err)),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_CONTROL_FRAME_BYTES {
-        anyhow::bail!("Control frame too large: {len} > {MAX_CONTROL_FRAME_BYTES}");
+        return Err(SfuError::ControlFrameTooLarge {
+            actual: len,
+            max: MAX_CONTROL_FRAME_BYTES,
+        });
     }
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
@@ -365,7 +374,7 @@ async fn read_control_message(recv: &mut RecvStream) -> Result<Option<ClientCont
     Ok(Some(msg))
 }
 
-async fn write_control_message(send: &mut SendStream, msg: &ServerControl) -> Result<()> {
+async fn write_control_message(send: &mut SendStream, msg: &ServerControl) -> Result<(), SfuError> {
     let framed = encode_control_frame(msg)?;
     send.write_all(&framed).await?;
     Ok(())
@@ -379,5 +388,5 @@ async fn reject_with_error(
 ) {
     let _ = write_control_message(ctrl_send, &ServerControl::Error { code, message }).await;
     let _ = ctrl_send.finish();
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), conn.closed()).await;
+    let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
 }

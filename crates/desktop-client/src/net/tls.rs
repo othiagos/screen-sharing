@@ -1,72 +1,101 @@
-use std::sync::Arc;
+//! Trust-On-First-Use (TOFU) TLS 1.3 certificate verification and QUIC client transport config.
 
-use anyhow::{Context, Result};
+use std::sync::Arc;
+use std::time::Duration;
+
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::crypto::{
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
-use shared_protocol::{format_cert_sha256_fingerprint, normalize_fingerprint, ALPN_SFU_QUIC};
+use shared_protocol::{ALPN_SFU_QUIC, format_cert_sha256_fingerprint, normalize_fingerprint};
+
+use crate::net::error::NetworkError;
+
+/// Returns the `ring` TLS crypto provider used by the client.
+#[expect(
+    deprecated,
+    reason = "Keep ring provider to avoid aws-lc-rs C/Perl build dependencies on Windows"
+)]
+fn ring_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
 
 /// Result of verifying the SFU TLS leaf certificate during handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TofuCheckResult {
+    /// Leaf certificate matched the pinned SHA-256 fingerprint.
     Trusted,
+    /// Server certificate was observed for the first time and requires explicit user trust.
     UntrustedNew {
+        /// Colon-separated uppercase SHA-256 fingerprint observed on the wire.
         fingerprint: String,
     },
+    /// Server certificate fingerprint changed compared to the previously pinned identity.
     Mismatch {
+        /// Normalized uppercase hex SHA-256 fingerprint previously trusted by the user.
         expected: String,
+        /// Colon-separated uppercase SHA-256 fingerprint presented by the server.
         actual: String,
     },
+}
+
+#[derive(Debug)]
+enum VerifyMode {
+    Probe,
+    Pinned(String),
 }
 
 /// Trust-On-First-Use (TOFU) TLS certificate verifier storing the observed SHA-256 fingerprint.
 #[derive(Debug)]
 pub struct TofuServerCertVerifier {
-    expected_norm: Option<String>,
+    mode: VerifyMode,
     observed_formatted: Mutex<Option<String>>,
     observed_norm: Mutex<Option<String>>,
-    probe_only: bool,
     supported_algs: WebPkiSupportedAlgorithms,
 }
 
 impl TofuServerCertVerifier {
     /// Strict verifier requiring an exact SHA-256 fingerprint match.
+    #[must_use]
     pub fn pinned(expected_fingerprint: &str) -> Arc<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = ring_crypto_provider();
         Arc::new(Self {
-            expected_norm: Some(normalize_fingerprint(expected_fingerprint)),
+            mode: VerifyMode::Pinned(normalize_fingerprint(expected_fingerprint)),
             observed_formatted: Mutex::new(None),
             observed_norm: Mutex::new(None),
-            probe_only: false,
-            supported_algs: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            supported_algs: provider.signature_verification_algorithms,
         })
     }
 
-    /// Probe verifier that records the peer's SHA-256 fingerprint so the UI can ask the user before trusting.
+    /// Probe verifier that records the peer's SHA-256 fingerprint so the UI can ask the user
+    /// before trusting.
+    #[must_use]
     pub fn probe() -> Arc<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = ring_crypto_provider();
         Arc::new(Self {
-            expected_norm: None,
+            mode: VerifyMode::Probe,
             observed_formatted: Mutex::new(None),
             observed_norm: Mutex::new(None),
-            probe_only: true,
-            supported_algs: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            supported_algs: provider.signature_verification_algorithms,
         })
     }
 
+    /// Returns the colon-separated SHA-256 fingerprint observed during the handshake, if any.
+    #[must_use]
     pub fn observed_fingerprint(&self) -> Option<String> {
         self.observed_formatted.lock().clone()
     }
 
+    /// Evaluates the recorded certificate identity against this verifier's configured mode.
+    #[must_use]
     pub fn check_result(&self) -> TofuCheckResult {
         let actual_fmt = self.observed_formatted.lock().clone();
         let actual_norm = self.observed_norm.lock().clone();
-        match (&self.expected_norm, actual_fmt, actual_norm) {
-            (Some(exp), Some(act_fmt), Some(act_norm)) => {
+        match (&self.mode, actual_fmt, actual_norm) {
+            (VerifyMode::Pinned(exp), Some(act_fmt), Some(act_norm)) => {
                 if *exp == act_norm {
                     TofuCheckResult::Trusted
                 } else {
@@ -76,7 +105,7 @@ impl TofuServerCertVerifier {
                     }
                 }
             }
-            (None, Some(act_fmt), _) => TofuCheckResult::UntrustedNew {
+            (VerifyMode::Probe, Some(act_fmt), _) => TofuCheckResult::UntrustedNew {
                 fingerprint: act_fmt,
             },
             _ => TofuCheckResult::Trusted,
@@ -92,27 +121,23 @@ impl ServerCertVerifier for TofuServerCertVerifier {
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, TlsError> {
+    ) -> Result<ServerCertVerified, TlsError> {
         let formatted = format_cert_sha256_fingerprint(end_entity.as_ref());
         let normalized = normalize_fingerprint(&formatted);
         *self.observed_formatted.lock() = Some(formatted.clone());
         *self.observed_norm.lock() = Some(normalized.clone());
 
-        if let Some(expected) = &self.expected_norm {
-            if *expected == normalized {
-                return Ok(ServerCertVerified::assertion());
+        match &self.mode {
+            VerifyMode::Pinned(expected) => {
+                if *expected == normalized {
+                    Ok(ServerCertVerified::assertion())
+                } else {
+                    Err(TlsError::General(format!(
+                        "SFU certificate fingerprint mismatch (expected {expected}, got {formatted})"
+                    )))
+                }
             }
-            return Err(TlsError::General(format!(
-                "SFU certificate fingerprint mismatch (expected {expected}, got {formatted})"
-            )));
-        }
-
-        if self.probe_only {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(TlsError::General(format!(
-                "Untrusted SFU certificate fingerprint: {formatted}"
-            )))
+            VerifyMode::Probe => Ok(ServerCertVerified::assertion()),
         }
     }
 
@@ -121,7 +146,7 @@ impl ServerCertVerifier for TofuServerCertVerifier {
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+    ) -> Result<HandshakeSignatureValid, TlsError> {
         verify_tls12_signature(message, cert, dss, &self.supported_algs)
     }
 
@@ -130,7 +155,7 @@ impl ServerCertVerifier for TofuServerCertVerifier {
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+    ) -> Result<HandshakeSignatureValid, TlsError> {
         verify_tls13_signature(message, cert, dss, &self.supported_algs)
     }
 
@@ -140,15 +165,22 @@ impl ServerCertVerifier for TofuServerCertVerifier {
 }
 
 /// Builds a Quinn `ClientConfig` backed by our TOFU verifier and `screenshare-sfu/1` ALPN.
-pub fn build_quic_client_config(verifier: Arc<TofuServerCertVerifier>) -> Result<quinn::ClientConfig> {
-    let mut crypto = rustls::ClientConfig::builder()
+///
+/// # Errors
+/// Returns [`NetworkError::TlsConfig`] if constructing the `rustls` or `quinn` crypto config fails.
+pub fn build_quic_client_config(
+    verifier: Arc<TofuServerCertVerifier>,
+) -> Result<quinn::ClientConfig, NetworkError> {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| NetworkError::TlsConfig(err.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     crypto.alpn_protocols = vec![ALPN_SFU_QUIC.to_vec()];
 
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
-        .context("Failed constructing Quinn QUIC client crypto config")?;
+        .map_err(|err| NetworkError::TlsConfig(err.to_string()))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
 
     let mut transport = quinn::TransportConfig::default();
@@ -156,8 +188,8 @@ pub fn build_quic_client_config(verifier: Arc<TofuServerCertVerifier>) -> Result
     transport.max_concurrent_bidi_streams(16u32.into());
     transport.datagram_receive_buffer_size(Some(512 * 1024));
     transport.datagram_send_buffer_size(512 * 1024);
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
-    if let Ok(idle) = std::time::Duration::from_secs(20).try_into() {
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    if let Ok(idle) = Duration::from_secs(20).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
     client_cfg.transport_config(Arc::new(transport));
@@ -165,7 +197,9 @@ pub fn build_quic_client_config(verifier: Arc<TofuServerCertVerifier>) -> Result
     Ok(client_cfg)
 }
 
-/// Derives a valid TLS SNI server name for an address host (falling back to `"localhost"` for IP literals).
+/// Derives a valid TLS SNI server name for an address host (falling back to `"localhost"` for IP
+/// literals).
+#[must_use]
 pub fn sni_for_host(host: &str) -> String {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.parse::<std::net::IpAddr>().is_ok() || trimmed.is_empty() {
@@ -186,42 +220,48 @@ mod tests {
         let fp = format_cert_sha256_fingerprint(der.as_ref());
 
         let pinned_ok = TofuServerCertVerifier::pinned(&fp);
-        assert!(pinned_ok
-            .verify_server_cert(
-                der,
-                &[],
-                &ServerName::try_from("localhost").unwrap(),
-                &[],
-                UnixTime::now(),
-            )
-            .is_ok());
+        assert!(
+            pinned_ok
+                .verify_server_cert(
+                    der,
+                    &[],
+                    &ServerName::try_from("localhost").unwrap(),
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_ok()
+        );
         assert_eq!(pinned_ok.check_result(), TofuCheckResult::Trusted);
 
         let pinned_bad = TofuServerCertVerifier::pinned("00:11:22:33");
-        assert!(pinned_bad
-            .verify_server_cert(
-                der,
-                &[],
-                &ServerName::try_from("localhost").unwrap(),
-                &[],
-                UnixTime::now(),
-            )
-            .is_err());
+        assert!(
+            pinned_bad
+                .verify_server_cert(
+                    der,
+                    &[],
+                    &ServerName::try_from("localhost").unwrap(),
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_err()
+        );
         assert!(matches!(
             pinned_bad.check_result(),
             TofuCheckResult::Mismatch { .. }
         ));
 
         let probe = TofuServerCertVerifier::probe();
-        assert!(probe
-            .verify_server_cert(
-                der,
-                &[],
-                &ServerName::try_from("localhost").unwrap(),
-                &[],
-                UnixTime::now(),
-            )
-            .is_ok());
+        assert!(
+            probe
+                .verify_server_cert(
+                    der,
+                    &[],
+                    &ServerName::try_from("localhost").unwrap(),
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_ok()
+        );
         assert_eq!(
             probe.check_result(),
             TofuCheckResult::UntrustedNew { fingerprint: fp }

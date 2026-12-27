@@ -7,7 +7,7 @@ use gpui_kit::{
     Stateful, Styled, StyledImage as _, Window, black, div, hsla, img, px,
 };
 use rust_i18n::t;
-use shared_protocol::{PeerId, ThrottleReason, TEXT_FOCUS_FPS};
+use shared_protocol::{PeerId, TEXT_FOCUS_FPS, ThrottleReason};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +31,7 @@ pub struct VideoTileStats {
     pub warning: Option<String>,
 }
 
+#[must_use]
 pub fn format_bitrate_compact(kbps: u32) -> String {
     if kbps >= 1000 {
         format!("{:.1} Mbps", kbps as f32 / 1000.0)
@@ -39,6 +40,7 @@ pub fn format_bitrate_compact(kbps: u32) -> String {
     }
 }
 
+#[must_use]
 pub fn format_friendly_resolution(width: u32, height: u32) -> String {
     match (width, height) {
         (1280, 720) => "720p".to_string(),
@@ -49,6 +51,7 @@ pub fn format_friendly_resolution(width: u32, height: u32) -> String {
     }
 }
 
+#[must_use]
 pub fn friendly_throttle_message(reason: ThrottleReason) -> Option<String> {
     match reason {
         ThrottleReason::None => None,
@@ -58,6 +61,7 @@ pub fn friendly_throttle_message(reason: ThrottleReason) -> Option<String> {
     }
 }
 
+#[must_use]
 pub fn is_significant_throttle(
     reason: ThrottleReason,
     bitrate_kbps: u32,
@@ -107,6 +111,7 @@ impl VideoSlot {
         self.image.take()
     }
 
+    #[must_use]
     pub fn image(&self) -> Option<Arc<RenderImage>> {
         self.image.clone()
     }
@@ -182,94 +187,93 @@ pub fn render_video_tile(
     }
 
     if options.show_stats
-        && let Some(st) = stats {
-            let mut lines: Vec<String> = Vec::new();
-            let eff_fps = st.effective_fps.unwrap_or(st.fps);
-            let show_throttle = is_significant_throttle(
-                st.throttle_reason,
-                st.bitrate_kbps.unwrap_or(0),
-                st.max_bitrate_kbps.unwrap_or(0),
-                eff_fps,
-                st.target_fps.unwrap_or(eff_fps),
-            );
-            let fps_text = if st
-                .target_fps
-                .is_some_and(|target| target <= u32::from(TEXT_FOCUS_FPS))
-            {
-                t!("modes.sharp_text").into_owned()
-            } else {
-                match st.target_fps {
-                    Some(target)
-                        if eff_fps < target && st.throttle_reason != ThrottleReason::None =>
-                    {
-                        format!("{}/{} fps", st.fps, target)
-                    }
-                    _ => format!("{} fps", st.fps),
+        && let Some(st) = stats
+    {
+        let mut lines: Vec<String> = Vec::new();
+        let eff_fps = st.effective_fps.unwrap_or(st.fps);
+        let show_throttle = is_significant_throttle(
+            st.throttle_reason,
+            st.bitrate_kbps.unwrap_or(0),
+            st.max_bitrate_kbps.unwrap_or(0),
+            eff_fps,
+            st.target_fps.unwrap_or(eff_fps),
+        );
+        let fps_text = if st
+            .target_fps
+            .is_some_and(|target| target <= u32::from(TEXT_FOCUS_FPS))
+        {
+            t!("modes.sharp_text").into_owned()
+        } else {
+            match st.target_fps {
+                Some(target) if eff_fps < target && st.throttle_reason != ThrottleReason::None => {
+                    format!("{}/{} fps", st.fps, target)
                 }
-            };
-            lines.push(format!("{}x{} • {fps_text}", st.width, st.height));
-            if let Some(backend) = &st.backend {
-                lines.push(backend.clone());
+                _ => format!("{} fps", st.fps),
             }
-            if let Some(kbps) = st.bitrate_kbps {
-                let br_str = match st.max_bitrate_kbps {
-                    Some(max_kbps)
-                        if max_kbps > 0
-                            && (st.throttle_reason != ThrottleReason::None
-                                || kbps < (max_kbps * 95) / 100) =>
-                    {
-                        format!(
-                            "{} / {}",
-                            format_bitrate_compact(kbps),
-                            format_bitrate_compact(max_kbps)
-                        )
-                    }
-                    _ => format_bitrate_compact(kbps),
-                };
-                lines.push(br_str);
-            }
-            if show_throttle {
-                lines.push(
-                    t!(
-                        "details.adapted",
-                        reason = throttle_reason_label(st.throttle_reason).as_str()
+        };
+        lines.push(format!("{}x{} • {fps_text}", st.width, st.height));
+        if let Some(backend) = &st.backend {
+            lines.push(backend.clone());
+        }
+        if let Some(kbps) = st.bitrate_kbps {
+            let br_str = match st.max_bitrate_kbps {
+                Some(max_kbps)
+                    if max_kbps > 0
+                        && (st.throttle_reason != ThrottleReason::None
+                            || kbps < (max_kbps * 95) / 100) =>
+                {
+                    format!(
+                        "{} / {}",
+                        format_bitrate_compact(kbps),
+                        format_bitrate_compact(max_kbps)
                     )
-                    .into_owned(),
-                );
-            }
-            if let Some(rtt) = st.rtt_ms {
-                lines.push(format!("RTT {rtt} ms"));
-            }
-            let summary = lines.join(" • ");
+                }
+                _ => format_bitrate_compact(kbps),
+            };
+            lines.push(br_str);
+        }
+        if show_throttle {
+            lines.push(
+                t!(
+                    "details.adapted",
+                    reason = throttle_reason_label(st.throttle_reason).as_str()
+                )
+                .into_owned(),
+            );
+        }
+        if let Some(rtt) = st.rtt_ms {
+            lines.push(format!("RTT {rtt} ms"));
+        }
+        let summary = lines.join(" • ");
 
-            let overlay = v_flex()
-                .gap_1()
-                .items_end()
-                .child(
-                    div()
+        let overlay = v_flex()
+            .gap_1()
+            .items_end()
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(cx.theme().radius)
+                    .bg(hsla(0., 0., 0., 0.76))
+                    .text_xs()
+                    .text_color(gpui_kit::white())
+                    .child(summary),
+            )
+            .when_some(st.warning.clone(), |el, warn_msg| {
+                el.child(
+                    h_flex()
                         .px_2p5()
                         .py_1()
                         .rounded(cx.theme().radius)
-                        .bg(hsla(0., 0., 0., 0.76))
+                        .bg(hsla(0.11, 0.85, 0.35, 0.85))
                         .text_xs()
                         .text_color(gpui_kit::white())
-                        .child(summary),
+                        .child(warn_msg),
                 )
-                .when_some(st.warning.clone(), |el, warn_msg| {
-                    el.child(
-                        h_flex()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(cx.theme().radius)
-                            .bg(hsla(0.11, 0.85, 0.35, 0.85))
-                            .text_xs()
-                            .text_color(gpui_kit::white())
-                            .child(warn_msg),
-                    )
-                });
+            });
 
-            tile = tile.child(div().absolute().right(px(10.)).top(px(10.)).child(overlay));
-        }
+        tile = tile.child(div().absolute().right(px(10.)).top(px(10.)).child(overlay));
+    }
 
     tile
 }

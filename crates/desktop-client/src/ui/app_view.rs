@@ -1,9 +1,12 @@
 use crate::config::AppConfig;
 use crate::i18n::AppLocale;
 use crate::media::{
-    BroadcastStats, LocalBroadcastSession, PeerAudioMixer, PeerMediaReceiver, PeerVideoStore,
+    BroadcastStats, LocalBroadcastSession, MediaError, PeerAudioMixer, PeerMediaReceiver,
+    PeerVideoStore,
 };
-use crate::net::{ConnectOutcome, ConnectRequest, SfuClient, SfuEvent, connect_sfu};
+use crate::net::{
+    ConnectOutcome, ConnectRequest, DisconnectKind, NetworkError, SfuClient, SfuEvent, connect_sfu,
+};
 use crate::ui::lobby::{LobbyEntities, TofuPromptState, render_lobby};
 use crate::ui::picker_modal::{PickerModalEvent, PickerModalState, open_picker_dialog};
 use crate::ui::stage::render_stage;
@@ -39,62 +42,66 @@ pub(crate) fn format_server_error(code: ControlErrorCode) -> String {
     }
 }
 
-pub(crate) fn is_unauthorized_error(raw: &str) -> bool {
-    raw.to_ascii_lowercase().contains("unauthorized")
+pub(crate) fn is_unauthorized_error(err: &NetworkError) -> bool {
+    matches!(
+        err,
+        NetworkError::ServerRejected {
+            code: ControlErrorCode::Unauthorized,
+            ..
+        }
+    )
 }
 
-pub(crate) fn format_connection_error(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("protocolmismatch") {
-        format_server_error(ControlErrorCode::ProtocolMismatch)
-    } else if lower.contains("unauthorized") {
-        format_server_error(ControlErrorCode::Unauthorized)
-    } else if lower.contains("invalidpassword") {
-        format_server_error(ControlErrorCode::InvalidPassword)
-    } else if lower.contains("roomnotfound") {
-        format_server_error(ControlErrorCode::RoomNotFound)
-    } else if lower.contains("host:port") || lower.contains("invalid socket address") {
-        t!("errors.invalid_server_address").into_owned()
-    } else if lower.contains("failed resolving")
-        || lower.contains("no ip address resolved")
-        || lower.contains("name or service not known")
-        || lower.contains("nodename nor servname")
-        || lower.contains("dns")
-    {
-        t!("errors.server_not_found").into_owned()
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        t!("errors.connection_timeout").into_owned()
-    } else if lower.contains("connection refused")
-        || lower.contains("unreachable")
-        || lower.contains("reset")
-    {
-        t!("errors.server_unreachable").into_owned()
-    } else {
-        t!("errors.connection_failed").into_owned()
+pub(crate) fn format_connection_error(err: &NetworkError) -> String {
+    match err {
+        NetworkError::ServerRejected { code, .. } => format_server_error(*code),
+        NetworkError::InvalidServerAddress { .. } => {
+            t!("errors.invalid_server_address").into_owned()
+        }
+        NetworkError::DnsResolution { .. } | NetworkError::NoResolvedAddress { .. } => {
+            t!("errors.server_not_found").into_owned()
+        }
+        NetworkError::HandshakeTimeout
+        | NetworkError::Connection(quinn::ConnectionError::TimedOut) => {
+            t!("errors.connection_timeout").into_owned()
+        }
+        NetworkError::Connection(quinn::ConnectionError::Reset) => {
+            t!("errors.server_unreachable").into_owned()
+        }
+        NetworkError::ConnectInit(_)
+        | NetworkError::Connection(_)
+        | NetworkError::TlsConfig(_)
+        | NetworkError::SocketBind(_)
+        | NetworkError::HandshakeClosed
+        | NetworkError::UnexpectedHandshake(_)
+        | NetworkError::Protocol(_)
+        | NetworkError::ControlFrameTooLarge { .. }
+        | NetworkError::AudioPayloadTooLarge { .. }
+        | NetworkError::UnknownStreamKind { .. }
+        | NetworkError::StreamRead(_)
+        | NetworkError::StreamReadToEnd(_)
+        | NetworkError::StreamWrite(_) => t!("errors.connection_failed").into_owned(),
     }
 }
 
-pub(crate) fn format_disconnect_reason(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
-        t!("errors.disconnect_timeout").into_owned()
-    } else if lower.contains("application closed") || lower.contains("locally closed") {
-        t!("errors.disconnect_closed").into_owned()
-    } else if lower.contains("reset") {
-        t!("errors.disconnect_reset").into_owned()
-    } else {
-        t!("errors.disconnect_generic").into_owned()
+pub(crate) fn format_disconnect_reason(kind: DisconnectKind) -> String {
+    match kind {
+        DisconnectKind::TimedOut => t!("errors.disconnect_timeout").into_owned(),
+        DisconnectKind::Closed => t!("errors.disconnect_closed").into_owned(),
+        DisconnectKind::Reset => t!("errors.disconnect_reset").into_owned(),
+        DisconnectKind::Other => t!("errors.disconnect_generic").into_owned(),
     }
 }
 
-pub(crate) fn format_capture_start_error(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("not found") || lower.contains("source not found") {
-        t!("errors.capture_not_found").into_owned()
-    } else if lower.contains("cancel") || lower.contains("no pipewire streams") {
-        t!("errors.capture_cancelled").into_owned()
-    } else {
-        t!("errors.capture_start_failed").into_owned()
+pub(crate) fn format_capture_start_error(err: &MediaError) -> String {
+    match err {
+        MediaError::SourceNotFound(_) => t!("errors.capture_not_found").into_owned(),
+        MediaError::Cancelled(_) => t!("errors.capture_cancelled").into_owned(),
+        MediaError::VideoCapture(_)
+        | MediaError::AudioCapture(_)
+        | MediaError::Codec(_)
+        | MediaError::AudioPlayback(_)
+        | MediaError::Protocol(_) => t!("errors.capture_start_failed").into_owned(),
     }
 }
 
@@ -103,77 +110,76 @@ pub(crate) fn should_show_fullscreen_overlays(
     last_activity: Instant,
     now: Instant,
 ) -> bool {
-    !is_fullscreen
-        || now.saturating_duration_since(last_activity) < FULLSCREEN_OVERLAY_IDLE_TIMEOUT
+    !is_fullscreen || now.saturating_duration_since(last_activity) < FULLSCREEN_OVERLAY_IDLE_TIMEOUT
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppScreen {
+pub(crate) enum AppScreen {
     Lobby,
     Stage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StageLayout {
+pub(crate) enum StageLayout {
     Grid,
     Focus(VideoTileKey),
 }
 
 #[derive(Clone)]
-pub struct PeerAudioUiState {
-    pub slider: Entity<SliderState>,
-    pub volume_pct: u32,
-    pub muted: bool,
-    pub _sub: Rc<Subscription>,
+pub(crate) struct PeerAudioUiState {
+    pub(crate) slider: Entity<SliderState>,
+    pub(crate) volume_pct: u32,
+    pub(crate) muted: bool,
+    _sub: Rc<Subscription>,
 }
 
 /// Root GPUI view coordinating Lobby, TOFU TLS verification, Capture Picker, and Stage.
 pub struct AppView {
     tokio_rt: Arc<tokio::runtime::Runtime>,
-    pub config: AppConfig,
-    pub screen: AppScreen,
-    pub lobby_entities: LobbyEntities,
-    pub show_advanced_lobby: bool,
+    pub(crate) config: AppConfig,
+    pub(crate) screen: AppScreen,
+    pub(crate) lobby_entities: LobbyEntities,
+    pub(crate) show_advanced_lobby: bool,
     _lobby_subs: Vec<Subscription>,
-    pub tofu_prompt: Option<TofuPromptState>,
-    pub is_connecting: bool,
+    pub(crate) tofu_prompt: Option<TofuPromptState>,
+    pub(crate) is_connecting: bool,
     pending_create_room: bool,
     pending_room_id: String,
     pending_room_password: Option<String>,
-    pub status_message: Option<(String, bool)>,
-    pub warning_banner: Option<String>,
+    pub(crate) status_message: Option<(String, bool)>,
+    pub(crate) warning_banner: Option<String>,
     dismissed_warning: Option<String>,
 
     session_cancel: CancellationToken,
-    pub video_store: Arc<PeerVideoStore>,
-    pub audio_mixer: PeerAudioMixer,
-    pub media_receiver: Arc<PeerMediaReceiver>,
+    pub(crate) video_store: Arc<PeerVideoStore>,
+    pub(crate) audio_mixer: PeerAudioMixer,
+    pub(crate) media_receiver: Arc<PeerMediaReceiver>,
     sfu_client: Option<SfuClient>,
     event_rx: Option<mpsc::UnboundedReceiver<SfuEvent>>,
     frame_notify_flag: Arc<AtomicBool>,
 
-    pub local_broadcast: Option<LocalBroadcastSession>,
-    pub local_broadcast_label: Option<String>,
-    pub show_local_preview: bool,
-    pub room_id: String,
-    pub local_peer_id: Option<PeerId>,
-    pub peers: Vec<PeerInfo>,
-    pub subscribed_peers: HashSet<PeerId>,
-    pub peer_sliders: HashMap<PeerId, PeerAudioUiState>,
-    pub video_slots: HashMap<PeerId, VideoSlot>,
-    pub local_preview_slot: VideoSlot,
+    pub(crate) local_broadcast: Option<LocalBroadcastSession>,
+    pub(crate) local_broadcast_label: Option<String>,
+    pub(crate) show_local_preview: bool,
+    pub(crate) room_id: String,
+    pub(crate) local_peer_id: Option<PeerId>,
+    pub(crate) peers: Vec<PeerInfo>,
+    pub(crate) subscribed_peers: HashSet<PeerId>,
+    pub(crate) peer_sliders: HashMap<PeerId, PeerAudioUiState>,
+    pub(crate) video_slots: HashMap<PeerId, VideoSlot>,
+    pub(crate) local_preview_slot: VideoSlot,
     stale_images: Vec<Arc<RenderImage>>,
 
-    pub stage_layout: StageLayout,
-    pub is_fullscreen: bool,
-    pub fullscreen_overlay_visible: bool,
+    pub(crate) stage_layout: StageLayout,
+    pub(crate) is_fullscreen: bool,
+    pub(crate) fullscreen_overlay_visible: bool,
     fullscreen_last_activity: Instant,
     fullscreen_last_mouse_pos: Option<Point<Pixels>>,
     pending_os_fullscreen: Option<(bool, Instant)>,
     force_exit_os_fullscreen: bool,
-    pub show_stats: bool,
-    pub rtt_ms: Option<u32>,
-    pub broadcast_stats: Option<BroadcastStats>,
+    pub(crate) show_stats: bool,
+    pub(crate) rtt_ms: Option<u32>,
+    pub(crate) broadcast_stats: Option<BroadcastStats>,
     picker_state: Option<(Entity<PickerModalState>, Subscription)>,
     connect_generation: u64,
     pump_active: bool,
@@ -181,6 +187,7 @@ pub struct AppView {
 }
 
 impl AppView {
+    /// Creates the root [`AppView`] bound to the given Tokio runtime and persisted [`AppConfig`].
     pub fn new(
         tokio_rt: Arc<tokio::runtime::Runtime>,
         config: AppConfig,
@@ -191,8 +198,7 @@ impl AppView {
         let session_cancel = CancellationToken::new();
         let video_store = PeerVideoStore::new();
         let audio_mixer = PeerAudioMixer::new(session_cancel.clone());
-        let media_receiver =
-            PeerMediaReceiver::new(Arc::clone(&video_store), audio_mixer.clone());
+        let media_receiver = PeerMediaReceiver::new(Arc::clone(&video_store), audio_mixer.clone());
         let frame_notify_flag = Arc::new(AtomicBool::new(false));
         let notify_flag = Arc::clone(&frame_notify_flag);
         media_receiver.set_frame_notifier(Arc::new(move || {
@@ -249,7 +255,7 @@ impl AppView {
         }
     }
 
-    pub fn toggle_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
         self.config.dark_mode = dark;
         let _ = self.config.save();
         let mode = if dark {
@@ -261,7 +267,12 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn set_locale(&mut self, locale: AppLocale, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_locale(
+        &mut self,
+        locale: AppLocale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.config.locale = Some(locale.code().to_string());
         let _ = self.config.save();
         crate::i18n::apply_locale(locale);
@@ -272,7 +283,7 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn begin_connect(&mut self, create_room: bool, cx: &mut Context<Self>) {
+    pub(crate) fn begin_connect(&mut self, create_room: bool, cx: &mut Context<Self>) {
         if self.is_connecting {
             return;
         }
@@ -304,7 +315,12 @@ impl AppView {
             .value()
             .trim()
             .to_string();
-        let pass_raw = self.lobby_entities.room_password.read(cx).value().to_string();
+        let pass_raw = self
+            .lobby_entities
+            .room_password
+            .read(cx)
+            .value()
+            .to_string();
 
         if server_addr.is_empty() {
             self.status_message = Some((t!("errors.enter_server").into_owned(), true));
@@ -325,9 +341,9 @@ impl AppView {
         let auth_token = (!token_raw.is_empty()).then_some(token_raw);
         let password = (!pass_raw.is_empty()).then_some(pass_raw);
 
-        self.config.server_addr = server_addr.clone();
-        self.config.nickname = nickname.clone();
-        self.config.auth_token = auth_token.clone();
+        self.config.server_addr.clone_from(&server_addr);
+        self.config.nickname.clone_from(&nickname);
+        self.config.auth_token.clone_from(&auth_token);
         let _ = self.config.save();
 
         self.pending_create_room = create_room;
@@ -339,7 +355,10 @@ impl AppView {
         self.connect_generation = self.connect_generation.wrapping_add(1);
         let connect_gen = self.connect_generation;
 
-        let pinned = self.config.pinned_fingerprint(&server_addr).map(str::to_string);
+        let pinned = self
+            .config
+            .pinned_fingerprint(&server_addr)
+            .map(str::to_string);
         let req = ConnectRequest {
             server_addr,
             nickname,
@@ -393,12 +412,11 @@ impl AppView {
                     }
                     Ok(Err(err)) => {
                         app.is_connecting = false;
-                        let raw = format!("{err:#}");
-                        tracing::warn!("Failed connecting to server: {raw}");
-                        if is_unauthorized_error(&raw) {
+                        tracing::warn!("Failed connecting to server: {err}");
+                        if is_unauthorized_error(&err) {
                             app.show_advanced_lobby = true;
                         }
-                        app.status_message = Some((format_connection_error(&raw), true));
+                        app.status_message = Some((format_connection_error(&err), true));
                     }
                     Err(join_err) => {
                         app.is_connecting = false;
@@ -414,13 +432,13 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn cancel_tofu(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_tofu(&mut self, cx: &mut Context<Self>) {
         self.tofu_prompt = None;
         self.status_message = Some((t!("lobby.status_cancelled").into_owned(), false));
         cx.notify();
     }
 
-    pub fn confirm_tofu_and_connect(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_tofu_and_connect(&mut self, cx: &mut Context<Self>) {
         let Some(tofu) = self.tofu_prompt.take() else {
             return;
         };
@@ -430,12 +448,12 @@ impl AppView {
         self.begin_connect(tofu.create_room, cx);
     }
 
-    pub fn open_capture_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_capture_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let modal = open_picker_dialog(&self.config, window, cx);
         let sub = cx.subscribe(&modal, |this, _, ev: &PickerModalEvent, cx| match ev {
             PickerModalEvent::Start { config, label } => {
                 this.picker_state = None;
-                this.start_local_broadcast(config.clone(), label.clone(), cx);
+                this.start_local_broadcast(config, label.clone(), cx);
             }
             PickerModalEvent::Cancelled => {
                 this.picker_state = None;
@@ -446,7 +464,7 @@ impl AppView {
 
     fn start_local_broadcast(
         &mut self,
-        stream_cfg: StreamConfig,
+        stream_cfg: &StreamConfig,
         source_label: String,
         cx: &mut Context<Self>,
     ) {
@@ -469,12 +487,7 @@ impl AppView {
         let preview_cb = Arc::new(move || {
             flag.store(true, Ordering::Release);
         });
-        match LocalBroadcastSession::start(
-            sfu,
-            stream_cfg,
-            Arc::clone(&self.video_store),
-            Some(preview_cb),
-        ) {
+        match LocalBroadcastSession::start(&sfu, stream_cfg, &self.video_store, Some(preview_cb)) {
             Ok(session) => {
                 session.set_local_preview_enabled(false);
                 self.broadcast_stats = Some(session.stats_snapshot());
@@ -483,16 +496,16 @@ impl AppView {
                 self.ensure_pump_started(cx);
             }
             Err(err) => {
-                let raw = err.to_string();
-                tracing::warn!("Failed starting local capture: {raw}");
+                tracing::warn!("Failed starting local capture: {err}");
                 self.local_broadcast_label = None;
-                self.warning_banner = Some(format_capture_start_error(&raw));
+                self.warning_banner = Some(format_capture_start_error(&err));
             }
         }
         cx.notify();
     }
 
-    pub fn has_fullscreen_target(&self) -> bool {
+    #[must_use]
+    pub(crate) fn has_fullscreen_target(&self) -> bool {
         !self.subscribed_peers.is_empty()
             || (self.local_broadcast.is_some() && self.show_local_preview)
     }
@@ -501,8 +514,7 @@ impl AppView {
         let current_target = self
             .pending_os_fullscreen
             .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(800))
-            .map(|(target, _)| target)
-            .unwrap_or_else(|| window.is_fullscreen());
+            .map_or_else(|| window.is_fullscreen(), |(target, _)| target);
         if current_target != fullscreen {
             window.toggle_fullscreen();
             self.pending_os_fullscreen = Some((fullscreen, Instant::now()));
@@ -518,7 +530,7 @@ impl AppView {
         }
     }
 
-    pub fn handle_fullscreen_mouse_move(
+    pub(crate) fn handle_fullscreen_mouse_move(
         &mut self,
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
@@ -534,7 +546,7 @@ impl AppView {
         }
     }
 
-    pub fn set_fullscreen(
+    pub(crate) fn set_fullscreen(
         &mut self,
         fullscreen: bool,
         window: &mut Window,
@@ -552,7 +564,7 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.is_fullscreen;
         self.set_fullscreen(next, window, cx);
     }
@@ -566,8 +578,7 @@ impl AppView {
                 return;
             }
         }
-        if self.screen != AppScreen::Stage
-            || (!self.is_fullscreen && self.force_exit_os_fullscreen)
+        if self.screen != AppScreen::Stage || (!self.is_fullscreen && self.force_exit_os_fullscreen)
         {
             self.force_exit_os_fullscreen = false;
             if os_fullscreen {
@@ -600,16 +611,20 @@ impl AppView {
         } else if let Some(img) = self.local_preview_slot.take_image() {
             self.stale_images.push(img);
         }
-        if matches!(self.stage_layout, StageLayout::Focus(VideoTileKey::LocalPreview)) {
+        if matches!(
+            self.stage_layout,
+            StageLayout::Focus(VideoTileKey::LocalPreview)
+        ) {
             self.stage_layout = StageLayout::Grid;
         }
     }
 
     fn handle_unexpected_broadcast_stop(&mut self, reason: String, cx: &mut Context<Self>) {
         if let Some(session) = self.local_broadcast.take()
-            && let Some(sfu) = self.sfu_client.as_ref() {
-                session.stop(sfu);
-            }
+            && let Some(sfu) = self.sfu_client.as_ref()
+        {
+            session.stop(sfu);
+        }
         self.clear_local_broadcast_state(None);
         if self.is_fullscreen && self.subscribed_peers.is_empty() {
             self.is_fullscreen = false;
@@ -619,7 +634,7 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn toggle_local_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_local_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.local_broadcast.is_none() {
             return;
         }
@@ -630,7 +645,10 @@ impl AppView {
         if !self.show_local_preview {
             self.video_store.clear_local_preview();
             self.local_preview_slot.clear(window);
-            if matches!(self.stage_layout, StageLayout::Focus(VideoTileKey::LocalPreview)) {
+            if matches!(
+                self.stage_layout,
+                StageLayout::Focus(VideoTileKey::LocalPreview)
+            ) {
                 self.stage_layout = StageLayout::Grid;
             }
             if self.is_fullscreen && self.subscribed_peers.is_empty() {
@@ -641,8 +659,9 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn stop_local_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let (Some(session), Some(sfu)) = (self.local_broadcast.take(), self.sfu_client.as_ref()) {
+    pub(crate) fn stop_local_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(session), Some(sfu)) = (self.local_broadcast.take(), self.sfu_client.as_ref())
+        {
             session.stop(sfu);
         }
         self.clear_local_broadcast_state(Some(window));
@@ -653,7 +672,7 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn toggle_peer_subscription(
+    pub(crate) fn toggle_peer_subscription(
         &mut self,
         peer_id: PeerId,
         subscribe: bool,
@@ -682,7 +701,7 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn toggle_peer_mute(&mut self, peer_id: PeerId, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_peer_mute(&mut self, peer_id: PeerId, cx: &mut Context<Self>) {
         if let Some(ui) = self.peer_sliders.get_mut(&peer_id) {
             ui.muted = !ui.muted;
             self.audio_mixer.set_peer_muted(peer_id, ui.muted);
@@ -722,19 +741,21 @@ impl AppView {
         );
     }
 
-    pub fn active_warning(&self) -> Option<String> {
+    #[must_use]
+    pub(crate) fn active_warning(&self) -> Option<String> {
         if let Some(w) = &self.warning_banner {
             return Some(w.clone());
         }
         if let Some(bs) = &self.broadcast_stats
             && let Some(w) = &bs.warning
-                && self.dismissed_warning.as_ref() != Some(w) {
-                    return Some(w.clone());
-                }
+            && self.dismissed_warning.as_ref() != Some(w)
+        {
+            return Some(w.clone());
+        }
         None
     }
 
-    pub fn dismiss_warning(&mut self, msg: String, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss_warning(&mut self, msg: String, cx: &mut Context<Self>) {
         if self.warning_banner.as_ref() == Some(&msg) {
             self.warning_banner = None;
         } else {
@@ -743,7 +764,7 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn leave_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn leave_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(sfu) = self.sfu_client.take() {
             if let Some(broadcast) = self.local_broadcast.take() {
                 broadcast.stop(&sfu);
@@ -824,7 +845,7 @@ impl AppView {
                     if let Some(reason) = app
                         .local_broadcast
                         .as_ref()
-                        .and_then(|bc| bc.unexpected_stop_reason())
+                        .and_then(LocalBroadcastSession::unexpected_stop_reason)
                     {
                         app.handle_unexpected_broadcast_stop(reason, cx);
                         unexpected_stopped = true;
@@ -899,7 +920,9 @@ impl AppView {
 
         for ev in events {
             match ev {
-                SfuEvent::TrustRequired { .. } | SfuEvent::Connected { .. } => {}
+                SfuEvent::TrustRequired { .. }
+                | SfuEvent::Connected { .. }
+                | SfuEvent::ForceKeyframe => {}
                 SfuEvent::RoomJoined {
                     room_id,
                     local_peer_id,
@@ -949,7 +972,6 @@ impl AppView {
                         }
                     }
                 }
-                SfuEvent::ForceKeyframe => {}
                 SfuEvent::RttUpdated { rtt_ms } => {
                     self.rtt_ms = Some(rtt_ms);
                 }
@@ -969,19 +991,20 @@ impl AppView {
                         self.warning_banner = Some(friendly);
                     }
                 }
-                SfuEvent::Disconnected { reason } => {
-                    tracing::warn!(%reason, "Disconnected from server");
+                SfuEvent::Disconnected { kind, reason } => {
+                    tracing::warn!(?kind, %reason, "Disconnected from server");
                     self.is_connecting = false;
                     if let Some(bc) = self.local_broadcast.take()
-                        && let Some(sfu) = &self.sfu_client {
-                            bc.stop(sfu);
-                        }
+                        && let Some(sfu) = &self.sfu_client
+                    {
+                        bc.stop(sfu);
+                    }
                     self.sfu_client = None;
                     self.event_rx = None;
                     let was_stage = self.screen == AppScreen::Stage;
                     self.reset_stage_state(None, cx);
                     if was_stage || self.tofu_prompt.is_none() {
-                        self.status_message = Some((format_disconnect_reason(&reason), true));
+                        self.status_message = Some((format_disconnect_reason(kind), true));
                     }
                 }
             }
@@ -1107,62 +1130,81 @@ mod tests {
         ];
         for code in server_codes {
             let msg = format_server_error(code);
-            assert!(!msg.is_empty());
+            assert_ne!(msg, "");
             assert!(!msg.contains("SFU"));
             assert!(!msg.contains(&format!("{code:?}")));
         }
 
+        let unauth_err = NetworkError::ServerRejected {
+            code: ControlErrorCode::Unauthorized,
+            message: "invalid token".to_string(),
+        };
         assert_eq!(
-            format_connection_error("SFU rejected Hello (Unauthorized): invalid token"),
+            format_connection_error(&unauth_err),
             format_server_error(ControlErrorCode::Unauthorized)
         );
-        assert!(is_unauthorized_error(
-            "SFU rejected Hello (Unauthorized): invalid token"
-        ));
+        assert!(is_unauthorized_error(&unauth_err));
         assert_eq!(
-            format_connection_error("SFU rejected Hello (ProtocolMismatch): expected v4"),
+            format_connection_error(&NetworkError::ServerRejected {
+                code: ControlErrorCode::ProtocolMismatch,
+                message: "expected v4".to_string(),
+            }),
             format_server_error(ControlErrorCode::ProtocolMismatch)
         );
         assert_eq!(
-            format_connection_error("Server address must be in host:port format"),
+            format_connection_error(&NetworkError::InvalidServerAddress {
+                addr: "bad".to_string(),
+            }),
             "Invalid server address. Use the format example.com:4433."
         );
         assert_eq!(
-            format_connection_error("Failed resolving SFU host 'bad.local:4433'"),
+            format_connection_error(&NetworkError::NoResolvedAddress {
+                host: "bad.local:4433".to_string(),
+            }),
             "Server not found. Check the address you entered."
         );
         assert_eq!(
-            format_connection_error("QUIC TLS handshake failed: timed out"),
+            format_connection_error(&NetworkError::HandshakeTimeout),
             "The server did not respond in time. Check your connection and try again."
         );
         assert_eq!(
-            format_connection_error("unexpected low-level quinn error"),
+            format_connection_error(&NetworkError::Connection(quinn::ConnectionError::Reset)),
+            "Could not reach the server. Check if it is running."
+        );
+        assert_eq!(
+            format_connection_error(&NetworkError::HandshakeClosed),
             "Could not connect to the server. Check the address and your internet connection."
         );
 
         assert_eq!(
-            format_disconnect_reason("timed out"),
+            format_disconnect_reason(DisconnectKind::TimedOut),
             "Connection lost: the server stopped responding."
         );
         assert_eq!(
-            format_disconnect_reason("application closed: 0"),
+            format_disconnect_reason(DisconnectKind::Closed),
             "Connection closed by the server."
         );
         assert_eq!(
-            format_disconnect_reason("connection reset by peer"),
+            format_disconnect_reason(DisconnectKind::Reset),
             "Connection interrupted unexpectedly."
+        );
+        assert_eq!(
+            format_disconnect_reason(DisconnectKind::Other),
+            "You were disconnected from the server."
         );
 
         assert_eq!(
-            format_capture_start_error("Source not found: Monitor id=1"),
+            format_capture_start_error(&MediaError::SourceNotFound("Monitor id=1".to_string())),
             "Could not find the selected screen or window."
         );
         assert_eq!(
-            format_capture_start_error("Portal returned no PipeWire streams"),
+            format_capture_start_error(&MediaError::Cancelled(
+                "Portal returned no PipeWire streams".to_string()
+            )),
             "Screen sharing cancelled."
         );
         assert_eq!(
-            format_capture_start_error("xcap error"),
+            format_capture_start_error(&MediaError::VideoCapture("xcap error".to_string())),
             "Could not start screen sharing."
         );
     }
